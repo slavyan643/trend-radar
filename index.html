@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🔭 Радар хайпу — TREND RADAR v1.0</title>
+<style>
+:root{--bg:#0a0c11;--card:#131720;--line:#232a38;--tx:#e9ecf2;--mut:#8a93a6;--gold:#e8b84a;--up:#3ddc97;--dn:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:18px 16px 8px;max-width:900px;margin:auto}h1{margin:0;font-size:22px;letter-spacing:.3px}h1 b{color:var(--gold)}
+.sub{color:var(--mut);font-size:12px}
+nav{position:sticky;top:0;z-index:5;background:rgba(10,12,17,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);display:flex;gap:4px;overflow-x:auto;padding:8px 12px}
+nav button,.chip{background:none;border:1px solid var(--line);color:var(--mut);border-radius:999px;padding:7px 13px;font-size:13px;white-space:nowrap;cursor:pointer}
+nav button.on,.chip.on{background:var(--gold);border-color:var(--gold);color:#111;font-weight:600}
+main{max-width:900px;margin:auto;padding:12px}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px 14px;margin:0 0 10px}
+.top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.ttl{font-weight:650;font-size:16px}.ttl a{color:var(--tx);text-decoration:none}
+.st{font-size:12px;color:var(--mut)}.big{font-size:20px;font-weight:700;color:var(--up);white-space:nowrap}
+.big.dn{color:var(--dn)}.meta{color:var(--mut);font-size:12px;margin-top:2px}
+svg{width:100%;height:56px;display:block;margin:8px 0 4px}
+.sim{font-size:13px;margin-top:4px}.idea{font-size:13px;color:#cfd5e0;margin-top:4px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+.row:last-child{border:0}.row a{color:var(--tx);text-decoration:none}.new{color:var(--gold);font-size:11px;font-weight:700}
+h3{margin:14px 2px 8px;font-size:15px;color:var(--gold)}
+.add{display:flex;gap:6px;margin-bottom:10px}.add input,.add select{background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:9px;font-size:14px}
+.add input{flex:1;min-width:0}.add button{background:var(--gold);border:0;border-radius:10px;padding:0 14px;font-weight:700}
+.x{background:none;border:0;color:var(--mut);font-size:18px;cursor:pointer}
+.note{color:var(--mut);font-size:12px;padding:6px 2px 30px}
+</style>
+</head>
+<body>
+<header><h1>🔭 Радар <b>хайпу</b></h1><div class="sub" id="upd">TREND RADAR v1.0 · завантаження…</div></header>
+<nav id="tabs"></nav>
+<main id="app"></main>
+<div class="note" style="max-width:900px;margin:auto;padding:0 14px 30px">Це сигнали, а не гарантії: частина «вибухів» гасне за тиждень. Для акцій і крипти хайп часто вже в ціні — це ідеї, не торговий сигнал.</div>
+<script>
+const VERSION="TREND RADAR v1.0";
+const CAT={events:"Події та люди",finance:"Фінанси",crypto:"Крипта",tech:"Техніка",goods:"Товари",fashion:"Одяг",auto:"Авто",toys:"Іграшки",food:"Їжа",fun:"Розваги",other:"Інше",watch:"⭐ Мій список"};
+const STG={"🌱":"зароджується","🚀":"росте","🔥":"пік","📉":"спадає","💀":"мертвий","—":"спокій"};
+const IDEA={events:"Контент: пояснення «що сталось», підбірки, хронологія. Мерч — лише якщо тема не трагічна.",
+finance:"Контент-розбір компанії чи людини. Не торговий сигнал: хайп часто вже в ціні.",
+crypto:"Контент і спостереження. Не торговий сигнал: у мемкоїнах ризик втрати дуже високий.",
+tech:"Огляди, гайди, аксесуари, перепродаж дефіцитних пристроїв.",
+goods:"Перепродаж, аналоги, аксесуари, набори. Перевір дефіцит і ціни на eBay.",
+fashion:"Принти й мерч у стилі тренду (без чужих логотипів), перепродаж, аналоги.",
+auto:"Запчастини, тюнінг-аксесуари, огляди, перепродаж.",
+toys:"Ранній вхід до піку: перепродаж, аксесуари, аналоги.",
+food:"Рецепти-контент, інгредієнти, набори «зроби сам».",
+fun:"Реакції, підбірки, квізи, власний фан-контент (без захищених персонажів).",
+other:"Контент «що це і чому всі шукають».",watch:"Стеж за стадією: найкращий момент — 🌱/🚀, до піку."};
+let D=null,tab="auto",cat="all",stg="all";
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt=n=>n>=1e6?(n/1e6).toFixed(1)+"M":n>=1e3?(n/1e3).toFixed(1)+"K":String(n);
+
+function analyze(v){
+ if(v.length<21||Math.max(...v)===0)return null;
+ const w=v.slice(0,-7).sort((a,b)=>a-b),base=Math.max(w[Math.floor(w.length/2)],1);
+ const last=v[v.length-1],peak=Math.max(...v),ratio=last/base;
+ const s=a=>a.reduce((x,y)=>x+y,0),mom=(s(v.slice(-3))/3)/Math.max(s(v.slice(-6,-3))/3,1);
+ let st="—";
+ if(peak/base>=5&&last<.2*peak&&ratio<2)st="💀";else if(ratio>=1.5&&last<.6*peak)st="📉";
+ else if(ratio>=3&&mom>=1.15)st="🚀";else if(ratio>=3)st="🔥";else if(ratio>=1.5&&mom>=1.05)st="🌱";
+ let k=0;for(let i=v.length-1;i>=0&&v[i]>=1.5*base;i--)k++;
+ const dbl=ratio>1.5?Math.max(k,1)/Math.log2(ratio):null;
+ return {base,last,ratio:Math.round(ratio*10)/10,stage:st,days:k,dbl};
+}
+function similar(a){
+ if(!D||!D.refs?.length||!a.dbl||!["🌱","🚀"].includes(a.stage))return null;
+ let b=null,bd=1e9;for(const r of D.refs){const d=Math.abs(Math.log(Math.max(a.dbl,.3)/Math.max(r.dbl,.3)));if(d<bd){bd=d;b=r}}
+ return {ref:b.name,year:b.peak.slice(0,4),rise:b.rise,fall:b.fall,mult:b.mult,left:Math.max(b.rise-a.days,0)};
+}
+function spark(v){
+ const mx=Math.max(...v,1),n=v.length,w=300,h=56;
+ const p=v.map((y,i)=>`${(i/(n-1)*w).toFixed(1)},${(h-3-y/mx*(h-6)).toFixed(1)}`).join(" ");
+ return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8b84a" stop-opacity=".35"/><stop offset="1" stop-color="#e8b84a" stop-opacity="0"/></linearGradient></defs><polygon points="0,${h} ${p} ${w},${h}" fill="url(#g)"/><polyline points="${p}" fill="none" stroke="#e8b84a" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function card(x,del){
+ const s=x.sim,dn=["📉","💀"].includes(x.stage);
+ return `<div class="card"><div class="top"><div><div class="st">${x.stage} ${STG[x.stage]||""} · ${esc(CAT[x.cat]||"")}</div>
+ <div class="ttl"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.t)}</a></div>
+ <div class="meta">${esc((x.langs||[x.lang]).join(", "))} · ${fmt(x.last)} переглядів/день · норма ${fmt(x.base)}</div>
+ ${x.desc?`<div class="meta">${esc(x.desc)}</div>`:""}</div>
+ <div style="text-align:right"><div class="big ${dn?"dn":""}">×${x.ratio}</div>${del?`<button class="x" onclick="unwatch('${esc(del)}')">✕</button>`:""}</div></div>
+ ${spark(x.v)}
+ ${s?`<div class="sim">🔁 Схоже на <b>${esc(s.ref)}</b> (${s.year}): ріст до піку ~${s.rise} дн., пік ×${s.mult}, спад ~${s.fall} дн.${s.left?` Орієнтовно до піку ще ~${s.left} дн.`:""}</div>`:""}
+ <div class="idea">💡 ${IDEA[x.cat]||IDEA.other}</div></div>`;
+}
+function tabs(){
+ const T={auto:"🔭 Автопошук",watch:"⭐ Мій список",src:"📡 Крипта·Техніка·Музика",refs:"🔁 Минулі хайпи"};
+ $("#tabs").innerHTML=Object.entries(T).map(([k,v])=>`<button class="${k===tab?"on":""}" onclick="tab='${k}';render()">${v}</button>`).join("");
+}
+function render(){
+ tabs();const A=$("#app");
+ if(!D){A.innerHTML=`<div class="card">Ще немає даних. Запусти збирач (GitHub → Actions → radar → Run workflow).</div>`;if(tab!=="watch")return}
+ if(tab==="auto"){
+  const all=D.topics,cnt={};all.forEach(x=>cnt[x.cat]=(cnt[x.cat]||0)+1);
+  const L=all.filter(x=>(cat==="all"||x.cat===cat)&&(stg==="all"||x.stage===stg));
+  A.innerHTML=`<div class="chips">${[["all","Всі ("+all.length+")"],...Object.keys(CAT).filter(k=>cnt[k]).map(k=>[k,CAT[k]+" ("+cnt[k]+")"])].map(([k,v])=>`<button class="chip ${cat===k?"on":""}" onclick="cat='${k}';render()">${v}</button>`).join("")}</div>
+  <div class="chips">${["all","🌱","🚀","🔥","📉"].map(k=>`<button class="chip ${stg===k?"on":""}" onclick="stg='${k}';render()">${k==="all"?"Усі стадії":k+" "+STG[k]}</button>`).join("")}</div>
+  ${L.map(x=>card(x)).join("")||'<div class="card">Нічого за цим фільтром.</div>'}`;
+ }else if(tab==="watch"){
+  A.innerHTML=`<div class="add"><input id="q" placeholder="Слово чи тема, напр. Labubu"><select id="lg"><option>en</option><option>uk</option><option>ru</option><option>de</option><option>es</option></select><button onclick="addWatch()">+</button></div><div id="wl"></div>
+  ${D&&D.watch?.length?`<h3>Зі збирача (config.json, з Telegram-сповіщеннями)</h3>${D.watch.map(x=>card(x)).join("")}`:""}`;
+  loadWatch();
+ }else if(tab==="src"){
+  const r=(a,f)=>a.map(f).join("")||'<div class="row">немає даних</div>';
+  const ch=D.charts||{};
+  A.innerHTML=`<h3>🪙 Крипта в тренді (CoinGecko)</h3><div class="card">${r(D.crypto,c=>`<div class="row"><a href="${esc(c.url)}" target="_blank">${esc(c.name)} <span class="st">${esc(c.sym)} · #${c.rank??"—"}</span></a><span style="color:${(c.ch??0)>=0?"var(--up)":"var(--dn)"}">${c.ch??"—"}%</span></div>`)}</div>
+  <h3>🛠 Нові проєкти GitHub за тиждень</h3><div class="card">${r(D.github,g=>`<div class="row"><a href="${esc(g.url)}" target="_blank">${esc(g.name)}<div class="st">${esc(g.desc)}</div></a><span>⭐${fmt(g.stars)}</span></div>`)}</div>
+  ${[["deezer","🎵 Deezer — світовий топ"],["songs","🍎 Apple Music — топ пісень"],["apps","📱 App Store — топ безкоштовних"]].map(([k,t])=>`<h3>${t}</h3><div class="card">${r(ch[k]||[],x=>`<div class="row"><a href="${esc(x.url)}" target="_blank">${x.pos}. ${esc(x.name)} <span class="st">${esc(x.by)}</span></a>${x.new?'<span class="new">🆕 НОВЕ</span>':""}</div>`)}</div>`).join("")}`;
+ }else{
+  A.innerHTML=`<div class="card">${(D.refs||[]).map(r=>`<div class="row"><span><b>${esc(r.name)}</b><div class="st">пік ${r.peak}</div></span><span class="st" style="text-align:right">ріст ~${r.rise} дн. · пік ×${r.mult}<br>спад ~${r.fall} дн.</span></div>`).join("")||"Ще немає даних"}</div>`;
+ }
+}
+const WK="tr_watch";
+const getW=()=>{try{return JSON.parse(localStorage.getItem(WK))||[]}catch(e){return[]}};
+const setW=a=>{try{localStorage.setItem(WK,JSON.stringify(a))}catch(e){}};
+function addWatch(){const q=$("#q").value.trim();if(!q)return;const k=$("#lg").value+"|"+q;const a=getW();if(!a.includes(k)){a.unshift(k);setW(a)}render()}
+function unwatch(k){setW(getW().filter(x=>x!==k));render()}
+async function live(lang,q){
+ const s=await(await fetch(`https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=1&format=json&origin=*`)).json();
+ const t=s.query?.search?.[0]?.title;if(!t)return null;
+ const f=d=>d.toISOString().slice(0,10).replace(/-/g,""),end=new Date(Date.now()-864e5),st=new Date(+end-59*864e5);
+ const j=await(await fetch(`https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/${lang}.wikipedia/all-access/user/${encodeURIComponent(t.replace(/ /g,"_"))}/daily/${f(st)}00/${f(end)}00`)).json();
+ const m={};(j.items||[]).forEach(i=>m[i.timestamp.slice(0,8)]=i.views);
+ const v=[],ks=[];for(let d=new Date(st);d<=end;d=new Date(+d+864e5)){v.push(m[f(d)]||0);ks.push(f(d))}
+ while(v.length>21&&!(ks[ks.length-1]in m)){v.pop();ks.pop()}
+ const a=analyze(v);if(!a)return null;
+ return {t,lang,cat:"watch",url:`https://${lang}.wikipedia.org/wiki/${encodeURIComponent(t.replace(/ /g,"_"))}`,v,...a,sim:similar(a)};
+}
+async function loadWatch(){
+ const el=$("#wl"),a=getW();if(!a.length){el.innerHTML='<div class="card st">Додай слово чи тему — дані беруться напряму з Вікіпедії.</div>';return}
+ el.innerHTML='<div class="card st">Завантажую…</div>';
+ const res=await Promise.all(a.map(async k=>{const[l,...r]=k.split("|");try{const x=await live(l,r.join("|"));return x?card(x,k):`<div class="card">${esc(r.join("|"))}: статтю не знайдено <button class="x" onclick="unwatch('${esc(k)}')">✕</button></div>`}catch(e){return`<div class="card">${esc(k)}: помилка мережі</div>`}}));
+ if(tab==="watch")el.innerHTML=res.join("");
+}
+fetch("data/radar.json?"+Date.now()).then(r=>r.ok?r.json():null).then(j=>{D=j;$("#upd").textContent=VERSION+(j?` · оновлено ${j.updated} · дані Вікіпедії за ${j.day||"—"}`:" · даних ще немає");render()}).catch(()=>{$("#upd").textContent=VERSION+" · даних ще немає";render()});
+</script>
+</body>
+</html>

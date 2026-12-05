@@ -1,0 +1,22 @@
+{
+  "version": "TREND RADAR v1.0",
+  "contact": "your-email@example.com",
+  "langs": ["en", "uk", "ru", "de", "es"],
+  "top_per_lang": 120,
+  "min_views": {"en": 5000, "de": 1500, "es": 1500, "ru": 1500, "uk": 400},
+  "max_topics": 150,
+  "alert_ratio": 5,
+  "alert_max": 8,
+  "apple_country": "us",
+  "blocklist": ["xxxx", "porn", "xhamster", "xvideos", "hentai"],
+  "watch": [
+    {"q": "Warren Buffett", "lang": "en"},
+    {"q": "Labubu", "lang": "en"},
+    {"q": "Bitcoin", "lang": "en"}
+  ],
+  "reference_hypes": [
+    "Fidget_spinner", "Pokémon_Go", "Labubu", "Wordle", "ChatGPT", "Squid_Game", "Among_Us",
+    "Fall_Guys", "Dogecoin", "Tiger_King", "Prime_(drink)", "Dubai_chocolate", "Clubhouse_(app)",
+    "Crocs", "Hatchimals", "Bottle_flipping", "Dalgona_coffee", "Barbenheimer"
+  ]
+}
