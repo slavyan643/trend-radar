@@ -1,56 +1,56 @@
 # -*- coding: utf-8 -*-
-# TREND RADAR v1.0 — збирач даних (запуск: python collector.py)
+# TREND RADAR v1.1 — збирач даних (запуск: python collector.py)
 import os, json, math, time, datetime as dt, urllib.parse
 import requests
+import tg
 
-VERSION = "TREND RADAR v1.0"
+VERSION = "TREND RADAR v1.1"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, "data")
 with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
     CFG = json.load(f)
 S = requests.Session()
-S.headers["User-Agent"] = "TrendRadar/1.0 (personal, non-commercial; %s)" % CFG.get("contact", "").encode("ascii", "ignore").decode()
+S.headers["User-Agent"] = "TrendRadar/1.1 (personal, non-commercial; %s)" % CFG.get("contact", "").encode("ascii", "ignore").decode()
 WM = "https://wikimedia.org/api/rest_v1/metrics/pageviews"
-TODAY = dt.datetime.utcnow().date()
-
-CAT_UA = {"events": "Події та люди", "finance": "Фінанси", "crypto": "Крипта", "tech": "Техніка",
-          "goods": "Товари", "fashion": "Одяг", "auto": "Авто", "toys": "Іграшки", "food": "Їжа",
-          "fun": "Розваги", "other": "Інше"}
+TODAY = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).date()
 
 # Типи з Вікіданих (P31) -> категорія. Порядок важливий.
 QMAP = {
     "crypto": {"Q13479982"},
-    "events": {"Q5", "Q1656682", "Q1190554", "Q198", "Q3839081", "Q40231", "Q175331", "Q2223653",
-               "Q8065", "Q7944", "Q8092", "Q16510064", "Q27020041", "Q500834", "Q13406554",
-               "Q12973014", "Q476028", "Q847017"},
+    "people": {"Q5"},
+    "events": {"Q1656682", "Q1190554", "Q198", "Q3839081", "Q40231", "Q175331", "Q2223653", "Q8065", "Q7944",
+               "Q8092", "Q16510064", "Q27020041", "Q500834", "Q13406554", "Q12973014", "Q476028", "Q847017"},
     "auto": {"Q3231690", "Q1420", "Q786820"},
     "tech": {"Q7397", "Q9135", "Q22645", "Q166142", "Q620615", "Q1668024", "Q35127", "Q3966"},
     "toys": {"Q11422", "Q131436"},
     "food": {"Q2095", "Q746549", "Q40050"},
     "fashion": {"Q11460"},
-    "fun": {"Q11424", "Q5398426", "Q7889", "Q482994", "Q7366", "Q134556", "Q215380", "Q21191270",
-            "Q24856", "Q202866", "Q581714", "Q8261", "Q7725634", "Q47461344", "Q15416", "Q8274",
-            "Q63952888", "Q24862"},
+    "fun": {"Q11424", "Q5398426", "Q7889", "Q482994", "Q7366", "Q134556", "Q215380", "Q21191270", "Q24856",
+            "Q202866", "Q581714", "Q8261", "Q7725634", "Q47461344", "Q15416", "Q8274", "Q63952888", "Q24862"},
     "finance": {"Q4830453", "Q783794", "Q891723", "Q6881511", "Q167037", "Q8142", "Q11691"},
     "goods": {"Q431289", "Q2424752"},
 }
 KW = {
     "crypto": ["cryptocurrency", "memecoin", "blockchain"],
+    "people": ["politician", "footballer", "player", "businessman", "businesswoman", "singer", "actor", "actress",
+               "rapper", "journalist", "athlete", "influencer", "youtuber"],
     "auto": ["automobile", " car ", "car model", "vehicle", "motorcycle", "pickup truck"],
     "tech": ["smartphone", "software", "mobile app", "chatbot", "artificial intelligence", "laptop", "gadget", "website"],
     "toys": ["toy", "board game", "collectible"],
     "food": ["food", "dish", "drink", "beverage", "snack", "chocolate", "candy"],
     "fashion": ["clothing", "footwear", "shoe", "sneaker", "fashion", "apparel"],
-    "fun": ["film", "television", "series", "album", "song", "video game", "band", "anime", "novel", "rapper", "singer", "actor", "actress"],
+    "fun": ["film", "television", "series", "album", "song", "video game", "band", "anime", "novel"],
     "finance": ["company", "corporation", "bank", "stock", "investor", "conglomerate"],
     "goods": ["brand", "product"],
-    "events": ["election", "war", "earthquake", "attack", "disaster", "politician", "footballer", "player", "president"],
+    "events": ["election", "war", "earthquake", "attack", "disaster", "tournament", "championship", "festival"],
 }
 NS = {"Special", "Spécial", "Spezial", "Especial", "Служебная", "Спеціальна", "Wikipedia", "Вікіпедія",
       "Википедия", "File", "Файл", "Datei", "Archivo", "Portal", "Портал", "Category", "Категорія",
       "Категория", "Kategorie", "Categoría", "Help", "Довідка", "Справка", "Hilfe", "Ayuda", "Template",
-      "Шаблон", "Vorlage", "Plantilla", "User", "Користувач", "Участник", "Benutzer", "Usuario", "Talk", "Anexo"}
+      "Шаблон", "Vorlage", "Plantilla", "User", "Користувач", "Участник", "Benutzer", "Usuario", "Talk", "Anexo", "Evento"}
 MAIN = {"Main_Page", "Головна_сторінка", "Заглавная_страница", "Wikipedia:Hauptseite", "Wikipedia:Portada", "-"}
+EXCL = {"Q47150325", "Q3186692", "Q577", "Q14795564"}  # дати й роки — не теми
+EBAY_CATS = {"goods", "fashion", "toys", "auto", "tech", "food"}
 
 
 def load(n, d):
@@ -73,7 +73,7 @@ def get(url, params=None, headers=None):
             r = S.get(url, params=params, headers=headers, timeout=40)
             if r.status_code == 200:
                 return r.json()
-            if r.status_code in (400, 403, 404):
+            if r.status_code in (400, 401, 403, 404):
                 return None
         except Exception as e:
             print("ERR", url[:90], e)
@@ -112,15 +112,20 @@ def ok_title(t):
     return not any(b in low for b in CFG.get("blocklist", []))
 
 
-def analyze(v):
+def analyze(v, minb=0):
     if len(v) < 21 or max(v) == 0:
         return None
-    w = sorted(v[:-7])
+    hist = v[:-7]
+    w = sorted(hist)
     base = max(w[len(w) // 2], 1)
+    # нова або майже невідома стаття: немає нормальної «норми» для порівняння
+    new = sum(1 for x in hist if x > 0) < 14 or base < minb
     last, peak = v[-1], max(v)
     ratio = last / base
     mom = (sum(v[-3:]) / 3) / max(sum(v[-6:-3]) / 3, 1)
-    if peak / base >= 5 and last < 0.2 * peak and ratio < 2:
+    if new:
+        st = "🆕"
+    elif peak / base >= 5 and last < 0.2 * peak and ratio < 2:
         st = "💀"
     elif ratio >= 1.5 and last < 0.6 * peak:
         st = "📉"
@@ -135,8 +140,9 @@ def analyze(v):
     k, i = 0, len(v) - 1
     while i >= 0 and v[i] >= 1.5 * base:
         k, i = k + 1, i - 1
-    dbl = round(max(k, 1) / math.log2(ratio), 1) if ratio > 1.5 else None
-    return {"base": base, "last": last, "ratio": round(ratio, 1), "mom": round(mom, 2), "stage": st, "days": k, "dbl": dbl}
+    dbl = round(max(k, 1) / math.log2(ratio), 1) if ratio > 1.5 and not new else None
+    return {"base": base, "last": last, "ratio": round(ratio, 1), "mom": round(mom, 2), "stage": st, "days": k,
+            "dbl": dbl, "new": new}
 
 
 def smooth(v, n=7):
@@ -177,7 +183,7 @@ def build_refs():
 
 
 def similar(a, refs):
-    if a["stage"] not in ("🌱", "🚀") or not a["dbl"] or not refs:
+    if a["stage"] not in ("🌱", "🚀") or not a["dbl"] or a["days"] < 3 or not refs:
         return None
     b = min(refs.values(), key=lambda r: abs(math.log(max(a["dbl"], 0.3) / max(r["dbl"], 0.3))))
     return {"ref": b["name"], "year": b["peak"][:4], "rise": b["rise"], "fall": b["fall"], "mult": b["mult"],
@@ -204,23 +210,26 @@ def qids(lang, titles):
     return out
 
 
-def wd_types(ids):
+def wd_info(ids):
     res = {}
-    for i in range(0, len(ids), 80):
-        ch = ids[i:i + 80]
-        q = ("SELECT ?i ?t ?d WHERE { VALUES ?i { %s } OPTIONAL { ?i wdt:P31 ?t } "
-             "OPTIONAL { ?i schema:description ?d FILTER(lang(?d)='en') } }") % " ".join("wd:" + x for x in ch)
+    for i in range(0, len(ids), 60):
+        ch = ids[i:i + 60]
+        q = ("SELECT ?i ?t ?lu ?le ?du ?de WHERE { VALUES ?i { %s } OPTIONAL { ?i wdt:P31 ?t } "
+             "OPTIONAL { ?i rdfs:label ?lu FILTER(lang(?lu)='uk') } OPTIONAL { ?i rdfs:label ?le FILTER(lang(?le)='en') } "
+             "OPTIONAL { ?i schema:description ?du FILTER(lang(?du)='uk') } "
+             "OPTIONAL { ?i schema:description ?de FILTER(lang(?de)='en') } }") % " ".join("wd:" + x for x in ch)
         j = get("https://query.wikidata.org/sparql", {"query": q, "format": "json"},
                 {"Accept": "application/sparql-results+json"})
         if not j:
             continue
         for b in j["results"]["bindings"]:
             k = b["i"]["value"].rsplit("/", 1)[1]
-            r = res.setdefault(k, {"t": set(), "d": ""})
+            r = res.setdefault(k, {"t": set(), "lu": "", "le": "", "du": "", "de": ""})
             if "t" in b:
                 r["t"].add(b["t"]["value"].rsplit("/", 1)[1])
-            if "d" in b:
-                r["d"] = b["d"]["value"]
+            for f in ("lu", "le", "du", "de"):
+                if f in b:
+                    r[f] = b[f]["value"]
     return res
 
 
@@ -228,7 +237,7 @@ def category(r):
     for cat, ids in QMAP.items():
         if r["t"] & ids:
             return cat
-    d = " " + r["d"].lower() + " "
+    d = " " + r["de"].lower() + " "
     for cat, words in KW.items():
         if any(w in d for w in words):
             return cat
@@ -247,29 +256,38 @@ def wiki_auto(refs):
         rows = []
         for t in [t for t, _ in top if ok_title(t)][:CFG["top_per_lang"]]:
             v = series(lang, t, d - dt.timedelta(days=59), d)
-            a = analyze(v)
-            if a and a["ratio"] >= 1.5 and a["last"] >= minv:
+            a = analyze(v, CFG["min_base"].get(lang, 15))
+            if a and (a["ratio"] >= 1.5 or a["new"]) and a["last"] >= minv:
                 rows.append((t, v, a))
-        miss = [t for t, _, _ in rows if f"{lang}:{t}" not in cats]
+        miss = [t for t, _, _ in rows if "n" not in cats.get(f"{lang}:{t}", {})]
         qm = qids(lang, miss)
-        info = wd_types(list(set(qm.values())))
+        info = wd_info(list(set(qm.values())))
         for t in miss:
             q = qm.get(t)
-            r = info.get(q, {"t": set(), "d": ""})
-            cats[f"{lang}:{t}"] = {"q": q or f"{lang}:{t}", "c": category(r), "d": r["d"][:120]}
+            r = info.get(q)
+            if not q or not r or r["t"] & EXCL:
+                cats[f"{lang}:{t}"] = {"q": None, "n": ""}
+                continue
+            cats[f"{lang}:{t}"] = {"q": q, "c": category(r), "n": r["lu"] or r["le"] or t.replace("_", " "),
+                                   "e": r["le"] or t.replace("_", " "), "d": (r["du"] or r["de"])[:110]}
         for t, v, a in rows:
             c = cats[f"{lang}:{t}"]
-            score = round(a["ratio"] * math.log10(a["last"] + 10), 1)
-            item = {"t": t.replace("_", " "), "lang": lang, "url": f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(t)}",
-                    "cat": c["c"], "desc": c["d"], "v": v, "score": score, "sim": similar(a, refs), **a}
+            if not c.get("q"):
+                continue  # немає запису у Вікіданих — службова чи сміттєва сторінка
+            score = 0 if a["new"] else round(a["ratio"] * math.log10(a["last"] + 10), 1)
+            item = {"t": t.replace("_", " "), "n": c["n"], "e": c["e"], "lang": lang, "cat": c["c"], "desc": c["d"],
+                    "url": f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(t)}", "v": v, "score": score,
+                    "sim": similar(a, refs), **a}
             old = found.get(c["q"])
             langs = sorted(set((old or {}).get("langs", []) + [lang]))
-            if not old or score > old["score"]:
+            if not old or score > old["score"] or (a["new"] and old.get("new") and a["last"] > old["last"]):
                 found[c["q"]] = item
             found[c["q"]]["langs"] = langs
         print(lang, d, "кандидатів:", len(rows))
     save("cats.json", cats)
-    return day, sorted(found.values(), key=lambda x: -x["score"])
+    L = sorted(found.values(), key=lambda x: -x["score"])
+    return day, [x for x in L if not x["new"]][:CFG["max_topics"]] + sorted(
+        [x for x in L if x["new"]], key=lambda x: -x["last"])[:40]
 
 
 def resolve(lang, q):
@@ -291,9 +309,60 @@ def wiki_watch(refs, day):
         v = series(lang, t, day - dt.timedelta(days=59), day)
         a = analyze(v)
         if a:
-            out.append({"q": w["q"], "t": t.replace("_", " "), "lang": lang, "cat": "watch",
-                        "url": f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(t)}", "v": v, "sim": similar(a, refs), **a})
+            out.append({"q": w["q"], "t": t.replace("_", " "), "n": w["q"], "e": w["q"], "lang": lang, "cat": "watch",
+                        "url": f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(t)}", "v": v,
+                        "sim": similar(a, refs), **a})
     return out
+
+
+def ebay(items):
+    cid, sec = os.environ.get("EBAY_CLIENT_ID"), os.environ.get("EBAY_CLIENT_SECRET")
+    if not cid or not sec:
+        return
+    try:
+        r = requests.post("https://api.ebay.com/identity/v1/oauth2/token", auth=(cid, sec), timeout=30,
+                          data={"grant_type": "client_credentials", "scope": "https://api.ebay.com/oauth/api_scope"})
+        tok = r.json().get("access_token")
+    except Exception as ex:
+        print("EBAY token", ex)
+        return
+    if not tok:
+        print("EBAY: токен не отримано", r.text[:200])
+        return
+    hist = load("ebay.json", {})
+    h = {"Authorization": "Bearer " + tok, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"}
+    for x in items:
+        q = x.get("e") or x["t"]
+        j = get("https://api.ebay.com/buy/browse/v1/item_summary/search", {"q": q, "limit": 50}, h)
+        if not j:
+            continue
+        pr = sorted(float(i["price"]["value"]) for i in j.get("itemSummaries", []) if i.get("price", {}).get("value"))
+        total, med = int(j.get("total", 0)), (pr[len(pr) // 2] if pr else None)
+        rec = hist.setdefault(q, {})
+        rec[str(TODAY)] = [total, med]
+        for k in sorted(rec)[:-40]:
+            del rec[k]
+        old = [rec[k][0] for k in sorted(rec) if k <= str(TODAY - dt.timedelta(days=6))]
+        chg = int(round((total / old[-1] - 1) * 100)) if old and old[-1] else None
+        x["ebay"] = {"total": total, "med": med, "chg": chg}
+    save("ebay.json", hist)
+
+
+def producthunt():
+    tok = os.environ.get("PH_TOKEN")
+    if not tok:
+        return []
+    q = "query($d:DateTime){posts(first:20,order:VOTES,postedAfter:$d){edges{node{name tagline votesCount url}}}}"
+    try:
+        r = S.post("https://api.producthunt.com/v2/api/graphql", timeout=40,
+                   headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                   json={"query": q, "variables": {"d": (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}})
+        ed = r.json()["data"]["posts"]["edges"]
+        return [{"name": e["node"]["name"], "tag": e["node"]["tagline"], "votes": e["node"]["votesCount"],
+                 "url": e["node"]["url"]} for e in ed]
+    except Exception as ex:
+        print("PH", ex)
+        return []
 
 
 def crypto():
@@ -321,10 +390,16 @@ def charts(snap):
     lists = {}
     j = get("https://api.deezer.com/chart/0/tracks", {"limit": 50}) or {}
     lists["deezer"] = [{"k": str(x["id"]), "name": x["title"], "by": x["artist"]["name"], "url": x["link"]} for x in j.get("data", [])]
-    for key, path in (("songs", "music/most-played/50/songs"), ("apps", "apps/top-free/50/apps")):
-        j = get(f"https://rss.applemarketingtools.com/api/v2/{CFG['apple_country']}/{path}.json") or {}
-        lists[key] = [{"k": x["id"], "name": x["name"], "by": x.get("artistName", ""), "url": x["url"]}
-                      for x in j.get("feed", {}).get("results", [])]
+    for key, path in (("songs", "topsongs"), ("apps", "topfreeapplications")):
+        j = get(f"https://itunes.apple.com/{CFG['apple_country']}/rss/{path}/limit=50/json") or {}
+        rows = []
+        for x in j.get("feed", {}).get("entry", []):
+            try:
+                rows.append({"k": x["id"]["attributes"]["im:id"], "name": x["im:name"]["label"],
+                             "by": x.get("im:artist", {}).get("label", ""), "url": x["id"]["label"]})
+            except Exception:
+                pass
+        lists[key] = rows
     if snap.get("date") != str(TODAY):
         snap["prev"], snap["date"] = snap.get("cur", {}), str(TODAY)
     snap["cur"] = {k: [x["k"] for x in v] for k, v in lists.items() if v}
@@ -335,31 +410,26 @@ def charts(snap):
     return lists
 
 
-def alerts(topics, watch):
-    tok, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT")
-    if not tok or not chat:
+def digest(topics, watch, day):
+    if not tg.TOK or not tg.CHAT:
         return
+    fav = load("bot.json", {}).get("fav") or tg.DEFAULT_FAV
     lim = str(TODAY - dt.timedelta(days=7))
     sent = {k: v for k, v in load("alerted.json", {}).items() if v >= lim}
-    msgs = []
-    for x in watch + topics:
-        if x["stage"] in ("🌱", "🚀") and x["ratio"] >= CFG["alert_ratio"]:
-            key = x["lang"] + ":" + x["t"]
-            if key in sent:
-                continue
-            sent[key] = str(TODAY)
-            line = f"{x['stage']} {x['t']} ({x['lang']}) ×{x['ratio']} — {CAT_UA.get(x.get('cat'), '⭐ мій список')}"
-            s = x.get("sim")
-            if s:
-                line += f"\n   схоже на {s['ref']} {s['year']}: ріст до піку ~{s['rise']} дн."
-            msgs.append(line + "\n   " + x["url"])
-    msgs = msgs[:CFG["alert_max"]]
-    if msgs:
-        try:
-            S.post(f"https://api.telegram.org/bot{tok}/sendMessage", timeout=30,
-                   data={"chat_id": chat, "text": "🔭 " + VERSION + "\n\n" + "\n\n".join(msgs), "disable_web_page_preview": "true"})
-        except Exception as e:
-            print("TG", e)
+    good = lambda x: x["stage"] in ("🌱", "🚀", "🔥") and x["ratio"] >= CFG["alert_ratio"] and x.get("days", 0) >= 2 and (x["lang"] + ":" + x["t"]) not in sent
+    w = [x for x in watch if good(x)]
+    pick = [x for x in topics if not x.get("new") and x["cat"] in fav and good(x)][:CFG["alert_max"]]
+    news = [x for x in topics if x.get("new")]
+    if not w and not pick:
+        print("Дайджест: нового немає")
+        save("alerted.json", sent)
+        return
+    for x in w + pick:
+        sent[x["lang"] + ":" + x["t"]] = str(TODAY)
+    head = (f"🔭 <b>Радар хайпу</b> · {tg.date_ua(day)}\n"
+            f"Теми, до яких різко зростає інтерес (твої основні: {' '.join(tg.CAT[c].split()[0] for c in fav)})")
+    tail = f"🆕 Ще {len(news)} нових тем — кнопка «Меню» → «Новинки»" if news else ""
+    tg.send(tg.pack(head, [tg.topic(x) for x in w + pick], tail), tg.MENU_KB)
     save("alerted.json", sent)
 
 
@@ -369,16 +439,19 @@ def main():
     topics, watch = old.get("topics", []), old.get("watch", [])
     yday = TODAY - dt.timedelta(days=1)
     ready = get(f"{WM}/top/en.wikipedia/all-access/{yday:%Y/%m/%d}") is not None
-    if state.get("wiki") != str(yday) and (ready or not state.get("wiki")):
+    fresh = state.get("wiki") != str(yday) or state.get("ver") != VERSION
+    if fresh and (ready or not state.get("wiki") or state.get("ver") != VERSION):
         d, t = wiki_auto(refs)
         if d and t:
-            topics, watch, state["wiki"] = t, wiki_watch(refs, d), str(d)
-            alerts(topics, watch)
+            topics, watch = t, wiki_watch(refs, d)
+            ebay([x for x in topics if x["cat"] in EBAY_CATS and not x["new"]][:20] + watch)
+            state["wiki"], state["ver"] = str(d), VERSION
+            digest(topics, watch, d)
     snap = load("snap.json", {})
-    out = {"version": VERSION, "updated": dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"), "day": state.get("wiki"),
-           "topics": topics[:CFG["max_topics"]], "watch": watch, "crypto": crypto() or old.get("crypto", []),
-           "github": github() or old.get("github", []), "charts": charts(snap),
-           "refs": sorted(refs.values(), key=lambda r: r["peak"])}
+    out = {"version": VERSION, "updated": dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M UTC"), "day": state.get("wiki"),
+           "topics": topics, "watch": watch, "crypto": crypto() or old.get("crypto", []),
+           "github": github() or old.get("github", []), "ph": producthunt() or old.get("ph", []),
+           "charts": charts(snap), "refs": sorted(refs.values(), key=lambda r: r["peak"])}
     save("snap.json", snap)
     save("state.json", state)
     save("radar.json", out)

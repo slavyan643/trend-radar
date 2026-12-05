@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>🔭 Радар хайпу — TREND RADAR v1.0</title>
+<title>🔭 Радар хайпу — TREND RADAR v1.1</title>
 <style>
 :root{--bg:#0a0c11;--card:#131720;--line:#232a38;--tx:#e9ecf2;--mut:#8a93a6;--gold:#e8b84a;--up:#3ddc97;--dn:#ff6b6b}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -31,15 +31,15 @@ h3{margin:14px 2px 8px;font-size:15px;color:var(--gold)}
 </style>
 </head>
 <body>
-<header><h1>🔭 Радар <b>хайпу</b></h1><div class="sub" id="upd">TREND RADAR v1.0 · завантаження…</div></header>
+<header><h1>🔭 Радар <b>хайпу</b></h1><div class="sub" id="upd">TREND RADAR v1.1 · завантаження…</div></header>
 <nav id="tabs"></nav>
 <main id="app"></main>
 <div class="note" style="max-width:900px;margin:auto;padding:0 14px 30px">Це сигнали, а не гарантії: частина «вибухів» гасне за тиждень. Для акцій і крипти хайп часто вже в ціні — це ідеї, не торговий сигнал.</div>
 <script>
-const VERSION="TREND RADAR v1.0";
-const CAT={events:"Події та люди",finance:"Фінанси",crypto:"Крипта",tech:"Техніка",goods:"Товари",fashion:"Одяг",auto:"Авто",toys:"Іграшки",food:"Їжа",fun:"Розваги",other:"Інше",watch:"⭐ Мій список"};
-const STG={"🌱":"зароджується","🚀":"росте","🔥":"пік","📉":"спадає","💀":"мертвий","—":"спокій"};
-const IDEA={events:"Контент: пояснення «що сталось», підбірки, хронологія. Мерч — лише якщо тема не трагічна.",
+const VERSION="TREND RADAR v1.1";
+const CAT={people:"Люди",events:"Події",finance:"Фінанси",crypto:"Крипта",tech:"Техніка",goods:"Товари",fashion:"Мода",auto:"Авто",toys:"Іграшки",food:"Їжа",fun:"Розваги",other:"Інше",watch:"⭐ Мій список"};
+const STG={"🆕":"нова тема","🌱":"зароджується","🚀":"росте","🔥":"пік","📉":"спадає","💀":"мертвий","—":"спокій"};
+const IDEA={people:"Контент «хто це і чому всі говорять», підбірки, цитати.",events:"Контент: пояснення «що сталось», підбірки, хронологія. Мерч — лише якщо тема не трагічна.",
 finance:"Контент-розбір компанії чи людини. Не торговий сигнал: хайп часто вже в ціні.",
 crypto:"Контент і спостереження. Не торговий сигнал: у мемкоїнах ризик втрати дуже високий.",
 tech:"Огляди, гайди, аксесуари, перепродаж дефіцитних пристроїв.",
@@ -80,10 +80,10 @@ function spark(v){
 function card(x,del){
  const s=x.sim,dn=["📉","💀"].includes(x.stage);
  return `<div class="card"><div class="top"><div><div class="st">${x.stage} ${STG[x.stage]||""} · ${esc(CAT[x.cat]||"")}</div>
- <div class="ttl"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.t)}</a></div>
+ <div class="ttl"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.n||x.t)}</a></div>
  <div class="meta">${esc((x.langs||[x.lang]).join(", "))} · ${fmt(x.last)} переглядів/день · норма ${fmt(x.base)}</div>
  ${x.desc?`<div class="meta">${esc(x.desc)}</div>`:""}</div>
- <div style="text-align:right"><div class="big ${dn?"dn":""}">×${x.ratio}</div>${del?`<button class="x" onclick="unwatch('${esc(del)}')">✕</button>`:""}</div></div>
+ <div style="text-align:right"><div class="big ${dn?"dn":""}">${x.new?"🆕":x.ratio>=50?"×50+":"×"+x.ratio}</div>${del?`<button class="x" onclick="unwatch('${esc(del)}')">✕</button>`:""}</div></div>
  ${spark(x.v)}
  ${s?`<div class="sim">🔁 Схоже на <b>${esc(s.ref)}</b> (${s.year}): ріст до піку ~${s.rise} дн., пік ×${s.mult}, спад ~${s.fall} дн.${s.left?` Орієнтовно до піку ще ~${s.left} дн.`:""}</div>`:""}
  <div class="idea">💡 ${IDEA[x.cat]||IDEA.other}</div></div>`;
@@ -99,7 +99,7 @@ function render(){
   const all=D.topics,cnt={};all.forEach(x=>cnt[x.cat]=(cnt[x.cat]||0)+1);
   const L=all.filter(x=>(cat==="all"||x.cat===cat)&&(stg==="all"||x.stage===stg));
   A.innerHTML=`<div class="chips">${[["all","Всі ("+all.length+")"],...Object.keys(CAT).filter(k=>cnt[k]).map(k=>[k,CAT[k]+" ("+cnt[k]+")"])].map(([k,v])=>`<button class="chip ${cat===k?"on":""}" onclick="cat='${k}';render()">${v}</button>`).join("")}</div>
-  <div class="chips">${["all","🌱","🚀","🔥","📉"].map(k=>`<button class="chip ${stg===k?"on":""}" onclick="stg='${k}';render()">${k==="all"?"Усі стадії":k+" "+STG[k]}</button>`).join("")}</div>
+  <div class="chips">${["all","🌱","🚀","🔥","📉","🆕"].map(k=>`<button class="chip ${stg===k?"on":""}" onclick="stg='${k}';render()">${k==="all"?"Усі стадії":k+" "+STG[k]}</button>`).join("")}</div>
   ${L.map(x=>card(x)).join("")||'<div class="card">Нічого за цим фільтром.</div>'}`;
  }else if(tab==="watch"){
   A.innerHTML=`<div class="add"><input id="q" placeholder="Слово чи тема, напр. Labubu"><select id="lg"><option>en</option><option>uk</option><option>ru</option><option>de</option><option>es</option></select><button onclick="addWatch()">+</button></div><div id="wl"></div>
