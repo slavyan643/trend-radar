@@ -1,0 +1,10 @@
+// TREND RADAR v1.2 — налаштування Cloudflare Worker
+{
+  "name": "trend-radar-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  "kv_namespaces": [{ "binding": "KV", "id": "edd9c36757534408a8c04c21b82a4e2f" }],
+  "ai": { "binding": "AI" },
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "observability": { "enabled": true }
+}

@@ -1,0 +1,541 @@
+// TREND RADAR v1.2 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
+// CoinGecko, StockTwits, Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
+// Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
+
+const VERSION = "TREND RADAR v1.2";
+const UA = { "User-Agent": "TrendRadar/1.2 (personal, non-commercial)" };
+const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+
+// Пороги сповіщень
+const TREND_MIN = 20000;       // Google: від 20 тис. пошуків
+const MEME_GROWTH = 300;       // мемкоїн: +300% за добу
+const MEME_VOL = 300000;       // обсяг за добу від $300 тис.
+const MEME_LIQ = 30000;        // ліквідність від $30 тис. (менше — дуже легко «руг»)
+const MEME_MAX_AGE_H = 168;    // монеті не більше 7 днів
+
+const CAT = {
+  finance: "💰 Фінанси", goods: "🛍 Товари", people: "👤 Люди", events: "📰 Події", fashion: "👗 Мода",
+  crypto: "🪙 Крипта", tech: "💻 Техніка", auto: "🚗 Авто", toys: "🧸 Іграшки", food: "🍔 Їжа",
+  fun: "🎬 Розваги", sport: "⚽ Спорт", other: "📦 Інше",
+};
+const DEFAULT_FAV = ["finance", "goods", "people", "events", "fashion"];
+const IDEA = {
+  finance: "розбір теми для контенту. Не торговий сигнал: хайп часто вже в ціні.",
+  goods: "перепродаж, аналоги, аксесуари, набори — перевір дефіцит і ціни.",
+  people: "пост чи відео «хто це і чому всі говорять», підбірки, цитати.",
+  events: "пояснення «що сталось», хронологія. Мерч — лише якщо тема не трагічна.",
+  fashion: "принти й мерч у стилі тренду (без чужих логотипів), перепродаж, аналоги.",
+  crypto: "контент і спостереження. Не торговий сигнал: дуже високий ризик втрат.",
+  tech: "огляди, гайди, аксесуари, перепродаж дефіцитних пристроїв.",
+  auto: "запчастини, аксесуари, огляди, перепродаж.",
+  toys: "ранній вхід до піку: перепродаж, аксесуари, аналоги.",
+  food: "рецепти-контент, інгредієнти, набори «зроби сам».",
+  fun: "реакції, огляди, квізи, свій фан-контент (без захищених персонажів).",
+  sport: "хайлайти, прогнози-контент, фан-мерч без офіційних логотипів.",
+  other: "контент «що це і чому всі шукають».",
+};
+
+// Ключові слова для запасної класифікації (коли AI недоступний)
+const KW = [
+  ["crypto", /\b(bitcoin|btc|crypto|ethereum|eth|solana|dogecoin|xrp|memecoin|token|coinbase|binance)\b/],
+  ["sport", /\b(vs|nfl|nba|mlb|nhl|ufc|wwe|ncaa|football|soccer|basketball|baseball|hockey|playoffs?|match|score|coach|quarterback|bowl|league|cup|grand prix|f1|tennis|golf)\b/],
+  ["finance", /\b(stocks?|shares|market|fed|interest rates?|earnings|ipo|nasdaq|dow|s&p|bank|inflation|mortgage|tariffs?|economy|jobs report|gold price|oil price)\b/],
+  ["fun", /\b(movie|film|series|season|episode|album|song|trailer|netflix|hbo|disney|show|concert|tour|grammy|oscars?|awards?|actor|actress|singer|rapper|anime)\b/],
+  ["tech", /\b(iphone|ipad|apple|google|ai|chatgpt|openai|gemini|android|samsung|app|outage|nvidia|microsoft|windows|update|meta|x\.com|tiktok)\b/],
+  ["auto", /\b(car|cars|tesla|ford|toyota|honda|chevy|chevrolet|jeep|recall|truck|ev)\b/],
+  ["fashion", /\b(fashion|dress|sneakers?|nike|adidas|outfit|shein|zara|gucci|collection|jordan)\b/],
+  ["toys", /\b(toy|toys|lego|labubu|pokemon|funko|barbie)\b/],
+  ["food", /\b(recipe|restaurant|food|mcdonald'?s|starbucks|menu|drink|chipotle|taco bell|wendy'?s)\b/],
+  ["goods", /\b(sale|deal|deals|black friday|cyber monday|costco|walmart|target|amazon|product|launch|stanley|shop)\b/],
+  ["events", /\b(election|shooting|storm|weather|snow|hurricane|tornado|earthquake|war|protest|crash|fire|killed|police|court|trial|verdict|attack|strike|explosion)\b/],
+  ["people", /\b(died|dies|dead|death|wife|husband|net worth|age|arrested|engaged|divorce|obituary)\b/],
+];
+
+// ---------- дрібні помічники ----------
+const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const num = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} млн` : n >= 1e3 ? `${Math.round(n / 1e3)} тис.` : `${Math.round(n || 0)}`);
+const usd = (n) => (n >= 1e9 ? `$${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `$${Math.round(n / 1e3)}K` : `$${Math.round(n || 0)}`);
+const pct = (n) => (n == null || isNaN(n) ? "—" : `${n >= 0 ? "+" : ""}${Math.round(n)}%`);
+const SEP = "\n\n━━━━━━━━━━\n\n";
+
+function ago(ts) {
+  const m = Math.max(0, Math.round((Date.now() - ts) / 60000));
+  if (m < 60) return `${m} хв тому`;
+  if (m < 1440) return `${Math.round(m / 60)} год тому`;
+  return `${Math.round(m / 1440)} д тому`;
+}
+function decode(s) {
+  return String(s || "")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_, d) => String.fromCharCode(+d)).trim();
+}
+function pack(head, items, tail = "") {
+  let t = head;
+  for (const it of items) {
+    if (t.length + it.length + SEP.length + tail.length > 3900) break;
+    t += SEP + it;
+  }
+  return t + (tail ? "\n\n" + tail : "");
+}
+async function getJSON(url, headers = {}, ttl = 120) {
+  try {
+    const r = await fetch(url, { headers: { ...UA, ...headers }, cf: { cacheTtl: ttl, cacheEverything: true } });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch { return null; }
+}
+async function getText(url, ttl = 120) {
+  try {
+    const r = await fetch(url, { headers: UA, cf: { cacheTtl: ttl, cacheEverything: true } });
+    return r.ok ? await r.text() : null;
+  } catch { return null; }
+}
+async function kvJSON(env, key, def) {
+  try { return (await env.KV.get(key, "json")) ?? def; } catch { return def; }
+}
+async function cached(env, key, ttl, fn) {
+  const hit = await kvJSON(env, "c:" + key, null);
+  if (hit) return hit;
+  const val = await fn();
+  if (val && val.length) await env.KV.put("c:" + key, JSON.stringify(val), { expirationTtl: Math.max(60, ttl) });
+  return val || [];
+}
+
+// ---------- Workers AI ----------
+async function aiJSON(env, prompt, maxTokens = 2500) {
+  if (!env.AI) return null;
+  try {
+    const r = await env.AI.run(AI_MODEL, {
+      messages: [
+        { role: "system", content: "You are a precise assistant. Reply with ONLY valid JSON, no comments, no markdown." },
+        { role: "user", content: prompt },
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.2,
+    });
+    const txt = typeof r?.response === "string" ? r.response : JSON.stringify(r?.response ?? "");
+    const a = txt.indexOf("["), b = txt.lastIndexOf("]");
+    if (a < 0 || b < a) return null;
+    return JSON.parse(txt.slice(a, b + 1));
+  } catch (e) {
+    console.log("AI error", String(e));
+    return null;
+  }
+}
+async function translate(env, texts) {
+  if (!texts.length) return texts;
+  const out = await aiJSON(env,
+    "Translate each string to Ukrainian. Keep names, tickers, brands and product names unchanged. " +
+    "Be short and natural. Return ONLY a JSON array of strings with the same length and order.\n" + JSON.stringify(texts));
+  return Array.isArray(out) && out.length === texts.length ? out.map((x, i) => String(x || texts[i])) : texts;
+}
+
+// ---------- Google Trends (Trending Now RSS) ----------
+function parseTrends(xml) {
+  const items = [];
+  for (const block of xml.split("<item>").slice(1)) {
+    const tag = (t) => { const m = block.match(new RegExp(`<${t}>([\\s\\S]*?)</${t}>`)); return m ? decode(m[1]) : ""; };
+    const q = tag("title");
+    if (!q) continue;
+    const tr = tag("ht:approx_traffic").replace(/[+,]/g, "");
+    const traffic = /m$/i.test(tr) ? parseFloat(tr) * 1e6 : /k$/i.test(tr) ? parseFloat(tr) * 1e3 : parseFloat(tr) || 0;
+    const news = [];
+    for (const nb of block.split("<ht:news_item>").slice(1, 4)) {
+      const nt = (t) => { const m = nb.match(new RegExp(`<${t}>([\\s\\S]*?)</${t}>`)); return m ? decode(m[1]) : ""; };
+      news.push({ title: nt("ht:news_item_title"), url: nt("ht:news_item_url"), source: nt("ht:news_item_source") });
+    }
+    items.push({ q, traffic, ts: Date.parse(tag("pubDate")) || Date.now(), news });
+  }
+  return items;
+}
+function kwCat(text) {
+  const t = " " + text.toLowerCase() + " ";
+  for (const [c, re] of KW) if (re.test(t)) return c;
+  return "other";
+}
+async function gTrends(env, geo = "US", fromCron = false) {
+  const xml = await getText(`https://trends.google.com/trending/rss?geo=${geo}`, 300);
+  if (!xml) return [];
+  const items = parseTrends(xml);
+  const aiKey = "ai:" + geo;
+  const ai = await kvJSON(env, aiKey, {});
+  const miss = items.filter((x) => !ai[x.q]).slice(0, 25);
+  if (miss.length) {
+    const lang = geo === "UA" ? "Ukrainian/Russian" : "English";
+    const res = await aiJSON(env,
+      `These are Google search trends (${geo}) with related ${lang} news headlines. For each item return an object: ` +
+      `{"i": index, "uk": short Ukrainian title of what this is (translate, keep names), ` +
+      `"why": one short Ukrainian sentence explaining why people search it now (based only on the headlines), ` +
+      `"cat": one of [finance, goods, people, events, fashion, crypto, tech, auto, toys, food, fun, sport, other] ` +
+      `(people = the trend is mainly about a specific person; sport = any sports game, athlete or team), ` +
+      `"idea": one short Ukrainian sentence how a small seller or content creator could use this hype ` +
+      `(content, merch, resale, related products); never advise buying stocks or crypto; for tragedies suggest only respectful informational content}. ` +
+      `Return ONLY a JSON array.\n` +
+      JSON.stringify(miss.map((x, i) => ({ i, q: x.q, news: x.news.slice(0, 2).map((n) => n.title) }))), 3000);
+    if (Array.isArray(res)) {
+      for (const r of res) {
+        const x = miss[r?.i];
+        if (x && r.uk) ai[x.q] = { uk: String(r.uk).slice(0, 90), why: String(r.why || "").slice(0, 220), cat: CAT[r.cat] ? r.cat : null, idea: String(r.idea || "").slice(0, 200) };
+      }
+      const keep = {};
+      for (const x of items) if (ai[x.q]) keep[x.q] = ai[x.q];
+      await env.KV.put(aiKey, JSON.stringify(keep));
+    }
+  }
+  const snapKey = "snap:" + geo;
+  const prev = await kvJSON(env, snapKey, {});
+  for (const x of items) {
+    const a = ai[x.q] || {};
+    x.uk = a.uk || ""; x.why = a.why || ""; x.idea = a.idea || "";
+    x.cat = a.cat || kwCat(x.q + " " + x.news.map((n) => n.title).join(" "));
+    if (!a.cat && x.cat === "other" && /^[a-z][a-z.'-]+( [a-z.'-]+){1,2}$/i.test(x.q) && !/\d/.test(x.q)) x.cat = "people";
+    x.up = prev[x.q] != null && x.traffic > prev[x.q];
+    x.fresh = Object.keys(prev).length > 0 && prev[x.q] == null;
+  }
+  if (fromCron) {
+    const snap = {};
+    for (const x of items) snap[x.q] = x.traffic;
+    await env.KV.put(snapKey, JSON.stringify(snap));
+  }
+  return items.sort((a, b) => b.traffic - a.traffic || b.ts - a.ts);
+}
+function fmtTrend(x, geo = "US") {
+  const where = geo === "UA" ? "в Україні" : "у США";
+  const n = x.news[0];
+  const lines = [
+    `🔥 <b>${esc(x.uk || x.q)}</b>${x.uk && x.uk.toLowerCase() !== x.q.toLowerCase() ? ` <i>(${esc(x.q)})</i>` : ""}`,
+    `${CAT[x.cat] || ""} · 📊 ${num(x.traffic)}+ пошуків ${where}${x.up ? " · 📈 росте" : x.fresh ? " · 🆕 нове" : ""} · ${ago(x.ts)}`,
+  ];
+  if (x.why) lines.push(`📰 ${esc(x.why)}`);
+  else if (n?.title) lines.push(`📰 ${esc(n.title)}`);
+  lines.push(`💡 Ідея: ${esc(x.idea || IDEA[x.cat] || IDEA.other)}`);
+  if (n?.url) lines.push(`<a href="${esc(n.url)}">Новина${n.source ? ": " + esc(n.source) : ""} →</a>`);
+  return lines.join("\n");
+}
+
+// ---------- Мемкоїни (GeckoTerminal) ----------
+async function memes(env, fresh = false) {
+  const load = async () => {
+    const seen = new Map();
+    for (const d of ["1h", "24h"]) {
+      const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?duration=${d}&page=1`, { Accept: "application/json" }, 60);
+      for (const p of j?.data || []) {
+        const a = p.attributes || {};
+        const addr = a.address;
+        if (!addr || seen.has(addr)) continue;
+        const pc = a.price_change_percentage || {}, vol = a.volume_usd || {};
+        seen.set(addr, {
+          addr, sym: String(a.name || "?").split(" / ")[0], h1: +pc.h1, h6: +pc.h6, h24: +pc.h24,
+          vol: +vol.h24 || 0, liq: +a.reserve_in_usd || 0, fdv: +a.fdv_usd || 0,
+          ageH: a.pool_created_at ? (Date.now() - Date.parse(a.pool_created_at)) / 36e5 : 1e9,
+          dex: p.relationships?.dex?.data?.id || "", url: `https://www.geckoterminal.com/solana/pools/${addr}`,
+        });
+      }
+    }
+    return [...seen.values()].sort((a, b) => b.vol - a.vol);
+  };
+  return fresh ? load() : cached(env, "memes", 180, load);
+}
+function fmtMeme(m, i) {
+  const age = m.ageH < 48 ? `${Math.round(m.ageH)} год` : `${Math.round(m.ageH / 24)} д`;
+  const risky = m.liq && m.liq < MEME_LIQ ? " ⚠️ мала ліквідність" : "";
+  return `${i != null ? i + 1 + ". " : ""}🐸 <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу · ${pct(m.h1)} за год\n` +
+    `    обсяг ${usd(m.vol)} · ліквідність ${m.liq ? usd(m.liq) : "—"} · капа ${usd(m.fdv)} · вік ${age}${m.dex === "pumpswap" ? " · pump.fun" : ""}${risky}\n` +
+    `    <a href="${m.url}">графік →</a>`;
+}
+
+// ---------- Інші джерела ----------
+async function coins(env) {
+  return cached(env, "coins", 600, async () => {
+    const j = await getJSON("https://api.coingecko.com/api/v3/search/trending", {}, 300);
+    return (j?.coins || []).slice(0, 12).map(({ item: it }) => ({
+      name: it.name, sym: it.symbol, rank: it.market_cap_rank,
+      ch: it.data?.price_change_percentage_24h?.usd, url: `https://www.coingecko.com/en/coins/${it.id}`,
+    }));
+  });
+}
+async function stocks(env) {
+  return cached(env, "stocks", 1200, async () => {
+    const j = await getJSON("https://api.stocktwits.com/api/2/trending/symbols.json", {}, 300);
+    const L = (j?.symbols || []).filter((s) => s.instrument_class !== "Crypto").slice(0, 10);
+    const why = await translate(env, L.map((s) => (s.trends?.summary || "").slice(0, 400)));
+    return L.map((s, i) => ({ sym: s.symbol, title: s.title, why: why[i], url: `https://stocktwits.com/symbol/${s.symbol}` }));
+  });
+}
+async function poly(env) {
+  return cached(env, "poly", 1200, async () => {
+    const j = await getJSON("https://gamma-api.polymarket.com/markets?order=volume24hr&ascending=false&closed=false&limit=10", {}, 300);
+    const L = (j || []).slice(0, 10);
+    const qs = await translate(env, L.map((m) => m.question));
+    return L.map((m, i) => {
+      let yes = null;
+      try { yes = parseFloat(JSON.parse(m.outcomePrices)[0]) * 100; } catch {}
+      return { q: qs[i], yes, vol: +m.volume24hr || 0, chg: m.oneDayPriceChange != null ? m.oneDayPriceChange * 100 : null,
+        url: `https://polymarket.com/event/${m.events?.[0]?.slug || m.slug}` };
+    });
+  });
+}
+async function bsky(env) {
+  return cached(env, "bsky", 1200, async () => {
+    const j = await getJSON("https://public.api.bsky.app/xrpc/app.bsky.unspecced.getTrends?limit=10", {}, 300);
+    const L = (j?.trends || []).slice(0, 10);
+    const tr = await translate(env, L.flatMap((t) => [t.displayName || t.topic, t.description || ""]));
+    return L.map((t, i) => ({ t: tr[2 * i], d: tr[2 * i + 1], posts: t.postCount || 0, cat: t.category || "", url: "https://bsky.app" + (t.link || "") }));
+  });
+}
+async function hn(env) {
+  return cached(env, "hn", 1800, async () => {
+    const ids = ((await getJSON("https://hacker-news.firebaseio.com/v0/topstories.json", {}, 300)) || []).slice(0, 10);
+    const L = (await Promise.all(ids.map((id) => getJSON(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, {}, 300)))).filter(Boolean);
+    const tt = await translate(env, L.map((s) => s.title));
+    return L.map((s, i) => ({ t: tt[i], score: s.score, comments: s.descendants || 0, url: s.url || `https://news.ycombinator.com/item?id=${s.id}`, hn: `https://news.ycombinator.com/item?id=${s.id}` }));
+  });
+}
+async function gh(env) {
+  return cached(env, "gh", 3600, async () => {
+    const d = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+    const j = await getJSON(`https://api.github.com/search/repositories?q=created:>${d}&sort=stars&order=desc&per_page=10`, { Accept: "application/vnd.github+json" }, 600);
+    const L = j?.items || [];
+    const ds = await translate(env, L.map((r) => (r.description || "").slice(0, 160)));
+    return L.map((r, i) => ({ name: r.full_name, desc: ds[i], stars: r.stargazers_count, url: r.html_url }));
+  });
+}
+async function appleList(kind) {
+  const j = await getJSON(`https://itunes.apple.com/us/rss/${kind}/limit=50/json`, {}, 900);
+  return (j?.feed?.entry || []).map((x) => ({ id: x.id?.attributes?.["im:id"], name: x["im:name"]?.label, by: x["im:artist"]?.label || "", url: x.id?.label }));
+}
+async function withNew(env, key, list) {
+  const today = new Date().toISOString().slice(0, 10);
+  const s = await kvJSON(env, "snap:" + key, {});
+  if (s.date !== today && list.length) {
+    s.prev = s.cur || []; s.cur = list.map((x) => x.id); s.date = today;
+    await env.KV.put("snap:" + key, JSON.stringify(s));
+  }
+  const prev = new Set(s.prev || []);
+  return list.map((x, i) => ({ ...x, pos: i + 1, new: prev.size > 0 && !prev.has(x.id) }));
+}
+async function apps(env) {
+  return cached(env, "apps", 3600, async () => withNew(env, "apps", await appleList("topfreeapplications")));
+}
+async function music(env) {
+  return cached(env, "music", 3600, async () => {
+    const dz = await getJSON("https://api.deezer.com/chart/0/tracks?limit=10", {}, 900);
+    const ap = await withNew(env, "songs", await appleList("topsongs"));
+    return [
+      ...(dz?.data || []).map((x, i) => ({ src: "dz", pos: i + 1, name: x.title, by: x.artist?.name, url: x.link })),
+      ...ap.slice(0, 10).map((x) => ({ src: "ap", ...x })),
+    ];
+  });
+}
+
+// ---------- Екрани ----------
+async function view(env, key) {
+  if (key === "us" || key === "ua") {
+    const geo = key.toUpperCase();
+    const L = (await gTrends(env, geo)).slice(0, 8);
+    return pack(`🔥 <b>Google Тренди ${geo === "UA" ? "🇺🇦 Україна" : "🇺🇸 США"}</b> · що зараз шукають найбільше`, L.map((x) => fmtTrend(x, geo)));
+  }
+  if (key.startsWith("cat_")) {
+    const c = key.slice(4);
+    const L = (await gTrends(env, "US")).filter((x) => x.cat === c).slice(0, 6);
+    if (!L.length) return `${CAT[c]}: зараз у Google-трендах США нічого з цієї категорії.\nСпробуй «🌅 Огляд» або інші джерела.`;
+    return pack(`${CAT[c]} · що зараз шукають у США`, L.map((x) => fmtTrend(x)));
+  }
+  if (key === "memes") {
+    const L = (await memes(env)).filter((m) => m.ageH <= 24 * 30).slice(0, 10);
+    return pack("🐸 <b>Мемкоїни Solana / pump.fun</b> · у тренді за 1 год і добу", L.map((m, i) => fmtMeme(m, i)),
+      "⚠️ Це не торговий сигнал. Більшість мемкоїнів падає до нуля, часто бувають «руги» (автори забирають гроші).");
+  }
+  if (key === "coins") {
+    const L = await coins(env);
+    return `🪙 <b>Крипта в тренді (CoinGecko)</b>\n\n` + L.map((c, i) => `${i + 1}. <a href="${c.url}">${esc(c.name)}</a> (${esc(c.sym)}) ${pct(c.ch)} · #${c.rank || "—"}`).join("\n") +
+      "\n\n⚠️ Це найпопулярніші пошуки, а не торговий сигнал.";
+  }
+  if (key === "stocks") {
+    const L = await stocks(env);
+    return pack("📈 <b>Акції, про які зараз говорять трейдери</b> (StockTwits)",
+      L.map((s, i) => `${i + 1}. <b>$${esc(s.sym)}</b> — ${esc(s.title)}\n${s.why ? "📰 " + esc(s.why) + "\n" : ""}<a href="${s.url}">обговорення →</a>`),
+      "⚠️ Це обговорення натовпу, а не порада купувати.");
+  }
+  if (key === "poly") {
+    const L = await poly(env);
+    return pack("🎲 <b>Polymarket</b> · на що зараз ставлять найбільше грошей",
+      L.map((m, i) => `${i + 1}. <b>${esc(m.q)}</b>\n📊 «Так» ${m.yes != null ? Math.round(m.yes) + "%" : "—"}${m.chg != null ? ` (${m.chg >= 0 ? "+" : ""}${m.chg.toFixed(1)} п.п. за добу)` : ""} · обсяг за добу ${usd(m.vol)}\n<a href="${m.url}">ринок →</a>`));
+  }
+  if (key === "bsky") {
+    const L = await bsky(env);
+    return pack("🦋 <b>Bluesky</b> · про що зараз пишуть у соцмережі",
+      L.map((t, i) => `${i + 1}. <b>${esc(t.t)}</b>\n${t.d ? esc(t.d) + "\n" : ""}💬 ${num(t.posts)} постів · <a href="${t.url}">стрічка →</a>`));
+  }
+  if (key === "hn") {
+    const L = await hn(env);
+    return pack("🧑‍💻 <b>Hacker News</b> · головне в технологіях зараз",
+      L.map((s, i) => `${i + 1}. <a href="${esc(s.url)}">${esc(s.t)}</a>\n    👍 ${s.score} · 💬 <a href="${s.hn}">${s.comments}</a>`));
+  }
+  if (key === "gh") {
+    const L = await gh(env);
+    return pack("🛠 <b>GitHub</b> · нові проєкти тижня, що найшвидше набирають зірки",
+      L.map((r, i) => `${i + 1}. <a href="${r.url}">${esc(r.name)}</a> ⭐${num(r.stars)}\n    ${esc(r.desc)}`));
+  }
+  if (key === "apps") {
+    const L = (await apps(env)).slice(0, 20);
+    return `📱 <b>App Store США — топ безкоштовних</b>\n\n` + L.map((a) => `${a.pos}. <a href="${esc(a.url)}">${esc(a.name)}</a>${a.new ? " 🆕" : ""}`).join("\n") + "\n\n🆕 — новенький у топі порівняно з учора";
+  }
+  if (key === "music") {
+    const L = await music(env);
+    const dz = L.filter((x) => x.src === "dz").map((x) => `${x.pos}. ${esc(x.name)} — ${esc(x.by)}`);
+    const ap = L.filter((x) => x.src === "ap").map((x) => `${x.pos}. ${esc(x.name)} — ${esc(x.by)}${x.new ? " 🆕" : ""}`);
+    return `🎵 <b>Deezer — світовий топ</b>\n\n${dz.join("\n")}\n\n🍎 <b>Apple Music США</b>\n\n${ap.join("\n")}`;
+  }
+  if (key === "overview") return overview(env);
+  return "Не зрозумів команду.";
+}
+async function overview(env) {
+  const [tr, mm, st, pm, bs] = await Promise.all([gTrends(env, "US"), memes(env), stocks(env), poly(env), bsky(env)]);
+  const parts = [`🌅 <b>Огляд зараз</b> · ${new Date().toLocaleString("uk-UA", { timeZone: "America/New_York", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" })}`];
+  if (tr.length) parts.push("🔥 <b>Google США</b>\n" + tr.slice(0, 5).map((x) => `• <b>${esc(x.uk || x.q)}</b> — ${num(x.traffic)}+${x.why ? ". " + esc(x.why) : ""}`).join("\n"));
+  const hot = mm.filter((m) => m.ageH <= 24 * 7).slice(0, 3);
+  if (hot.length) parts.push("🐸 <b>Мемкоїни</b>\n" + hot.map((m) => `• <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу, обсяг ${usd(m.vol)}`).join("\n"));
+  if (st.length) parts.push("📈 <b>Акції в обговоренні</b>\n" + st.slice(0, 3).map((s) => `• <b>$${esc(s.sym)}</b> — ${esc(s.title)}`).join("\n"));
+  if (pm.length) parts.push("🎲 <b>Polymarket</b>\n" + pm.slice(0, 3).map((m) => `• ${esc(m.q)} — «Так» ${m.yes != null ? Math.round(m.yes) + "%" : "—"}`).join("\n"));
+  if (bs.length) parts.push("🦋 <b>Bluesky</b>\n" + bs.slice(0, 3).map((t) => `• ${esc(t.t)}`).join("\n"));
+  return parts.join("\n\n").slice(0, 4000);
+}
+
+// ---------- Telegram ----------
+async function tg(env, method, data) {
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TG_TOKEN}/${method}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+    });
+    const j = await r.json();
+    if (!j.ok && !/not modified/.test(j.description || "")) console.log("TG", method, j.description);
+    return j;
+  } catch (e) { console.log("TG err", String(e)); return null; }
+}
+const send = (env, text, kb) => tg(env, "sendMessage", { chat_id: env.TG_CHAT, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
+const edit = (env, chat, mid, text, kb) => tg(env, "editMessageText", { chat_id: chat, message_id: mid, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
+
+async function settings(env) {
+  const s = await kvJSON(env, "settings", {});
+  return { fav: s.fav || [...DEFAULT_FAV], alerts: s.alerts !== false, memeAlerts: s.memeAlerts !== false };
+}
+const rows = (btns, n) => { const r = []; for (let i = 0; i < btns.length; i += n) r.push(btns.slice(i, i + n)); return r; };
+function mainKb(s) {
+  return [
+    [{ text: "🌅 Огляд зараз", callback_data: "v:overview" }],
+    [{ text: "🔥 Google 🇺🇸 США", callback_data: "v:us" }, { text: "🔥 Google 🇺🇦 Україна", callback_data: "v:ua" }],
+    ...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "⭐" : "") + CAT[c], callback_data: "v:cat_" + c })), 3),
+    [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "🪙 Крипта", callback_data: "v:coins" }],
+    [{ text: "📈 Акції", callback_data: "v:stocks" }, { text: "🎲 Polymarket", callback_data: "v:poly" }],
+    [{ text: "🦋 Bluesky", callback_data: "v:bsky" }, { text: "🧑‍💻 Hacker News", callback_data: "v:hn" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
+    [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
+    [{ text: "⭐ Основні ✏️", callback_data: "f" }, { text: `🔔 ${s.alerts ? "✅" : "❌"}`, callback_data: "a" }, { text: `🐸🔔 ${s.memeAlerts ? "✅" : "❌"}`, callback_data: "am" }],
+  ];
+}
+const backKb = (key) => [[{ text: "⬅️ Меню", callback_data: "m" }, { text: "🔄 Оновити", callback_data: "v:" + key }]];
+const favKb = (s) => [...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "✅ " : "▫️ ") + CAT[c], callback_data: "t:" + c })), 2), [{ text: "⬅️ Готово", callback_data: "m" }]];
+function menuText(s) {
+  return `🔭 <b>Радар хайпу</b> · ${VERSION}\n\n` +
+    `⭐ Основні: ${s.fav.map((c) => CAT[c]).join(", ")}\n` +
+    `🔔 Сповіщення про хайп в основних: ${s.alerts ? "увімкнені" : "вимкнені"}\n` +
+    `🐸 Сповіщення про мемкоїни: ${s.memeAlerts ? "увімкнені" : "вимкнені"}\n` +
+    `Перевірка кожні 30 хв. Вибери, що показати:`;
+}
+
+async function handleUpdate(env, u) {
+  const own = (id) => String(id) === String(env.TG_CHAT);
+  if (u.callback_query) {
+    const q = u.callback_query, chat = q.message?.chat?.id, mid = q.message?.message_id, d = q.data || "";
+    if (!own(chat)) return;
+    await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: d.startsWith("v:") ? "⏳ Завантажую…" : "" });
+    const s = await settings(env);
+    if (d === "m") return edit(env, chat, mid, menuText(s), mainKb(s));
+    if (d === "f") return edit(env, chat, mid, "⭐ <b>Основні категорії</b> (до 5)\nПо них приходять сповіщення, коли щось різко набирає інтерес:", favKb(s));
+    if (d.startsWith("t:")) {
+      const c = d.slice(2);
+      if (s.fav.includes(c)) s.fav = s.fav.filter((x) => x !== c);
+      else if (s.fav.length < 5) s.fav.push(c);
+      else await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: "Максимум 5 — спочатку зніми одну", show_alert: true });
+      await env.KV.put("settings", JSON.stringify(s));
+      return edit(env, chat, mid, "⭐ <b>Основні категорії</b> (до 5)\nПо них приходять сповіщення, коли щось різко набирає інтерес:", favKb(s));
+    }
+    if (d === "a" || d === "am") {
+      if (d === "a") s.alerts = !s.alerts; else s.memeAlerts = !s.memeAlerts;
+      await env.KV.put("settings", JSON.stringify(s));
+      return edit(env, chat, mid, menuText(s), mainKb(s));
+    }
+    if (d.startsWith("v:")) {
+      const key = d.slice(2);
+      let text;
+      try { text = await view(env, key); } catch (e) { console.log("view", key, String(e)); text = "⚠️ Джерело зараз не відповідає. Спробуй «🔄 Оновити» за хвилину."; }
+      return edit(env, chat, mid, text, backKb(key));
+    }
+    return;
+  }
+  const m = u.message;
+  if (m && own(m.chat?.id)) {
+    const s = await settings(env);
+    return send(env, menuText(s), mainKb(s));
+  }
+}
+
+// ---------- Сповіщення (cron кожні 30 хв) ----------
+async function cron(env) {
+  const s = await settings(env);
+  const sent = await kvJSON(env, "sent", {});
+  const now = Date.now();
+  for (const k of Object.keys(sent)) if (now - sent[k] > 3 * 864e5) delete sent[k];
+  const out = [];
+  const tr = await gTrends(env, "US", true);
+  if (s.alerts) {
+    for (const x of tr) {
+      if (out.length >= 5) break;
+      if (s.fav.includes(x.cat) && x.traffic >= TREND_MIN && !sent["t:" + x.q]) { out.push(fmtTrend(x)); sent["t:" + x.q] = now; }
+    }
+  }
+  if (s.memeAlerts) {
+    let n = 0;
+    for (const mm of await memes(env, true)) {
+      if (n >= 3) break;
+      if (mm.ageH <= MEME_MAX_AGE_H && mm.h24 >= MEME_GROWTH && mm.vol >= MEME_VOL && mm.liq >= MEME_LIQ && !sent["m:" + mm.addr]) {
+        out.push(fmtMeme(mm) + "\n⚠️ Не торговий сигнал, високий ризик «ругу»."); sent["m:" + mm.addr] = now; n++;
+      }
+    }
+  }
+  if (out.length) {
+    await send(env, pack("🔔 <b>Радар хайпу</b> · щойно різко зросло", out), [[{ text: "📋 Меню", callback_data: "m" }]]);
+    await env.KV.put("sent", JSON.stringify(sent));
+  }
+}
+
+async function secretOf(token) {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("trend-radar:" + token));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 48);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (!env.TG_TOKEN || !env.TG_CHAT) return new Response("Додай секрети TG_TOKEN і TG_CHAT у Settings → Variables and Secrets", { status: 500 });
+    if (url.pathname === "/tg" && request.method === "POST") {
+      if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== (await secretOf(env.TG_TOKEN))) return new Response("forbidden", { status: 403 });
+      const u = await request.json().catch(() => null);
+      if (u) ctx.waitUntil(handleUpdate(env, u));
+      return new Response("ok");
+    }
+    if (url.pathname === "/setup") {
+      const r = await tg(env, "setWebhook", { url: `${url.origin}/tg`, secret_token: await secretOf(env.TG_TOKEN), allowed_updates: ["message", "callback_query"], drop_pending_updates: true });
+      await tg(env, "setMyCommands", { commands: [{ command: "start", description: "Меню радара" }] });
+      const s = await settings(env);
+      if (r?.ok) await send(env, "✅ Бот підключено!\n\n" + menuText(s), mainKb(s));
+      return new Response(r?.ok ? `✅ ${VERSION}: бот підключено. Перевір Telegram.` : `❌ Помилка: ${r?.description || "немає відповіді"}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    return new Response(`${VERSION} працює`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(cron(env));
+  },
+};
