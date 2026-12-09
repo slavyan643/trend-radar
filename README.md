@@ -1,4 +1,4 @@
-# TREND RADAR v1.2 — Радар хайпу (Telegram-бот на Cloudflare)
+# TREND RADAR v1.3 — Радар хайпу (Telegram-бот на Cloudflare)
 
 Код бота — у папці `worker`. Cloudflare сам розгортає його з GitHub після кожної зміни.
 
@@ -6,7 +6,7 @@
 - Google Trends «Trending Now» (США і Україна) — що люди шукають зараз, з новиною-поясненням
 - GeckoTerminal — мемкоїни Solana / pump.fun
 - CoinGecko — крипта в тренді
-- StockTwits — акції, про які говорять трейдери
+- Alpha Vantage + Finnhub (безкоштовні ключі ALPHAVANTAGE_KEY, FINNHUB_KEY) — лідери росту, новини ринку, IPO, звіти
 - Polymarket — на що ставлять найбільше грошей
 - Bluesky — теми соцмережі
 - Hacker News, GitHub — технології

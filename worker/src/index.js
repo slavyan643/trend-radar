@@ -1,10 +1,10 @@
-// TREND RADAR v1.2 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v1.3 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
-// CoinGecko, StockTwits, Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
+// CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.2";
-const UA = { "User-Agent": "TrendRadar/1.2 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v1.3";
+const UA = { "User-Agent": "TrendRadar/1.3 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
 // Пороги сповіщень
@@ -17,7 +17,7 @@ const MEME_MAX_AGE_H = 168;    // монеті не більше 7 днів
 const CAT = {
   finance: "💰 Фінанси", goods: "🛍 Товари", people: "👤 Люди", events: "📰 Події", fashion: "👗 Мода",
   crypto: "🪙 Крипта", tech: "💻 Техніка", auto: "🚗 Авто", toys: "🧸 Іграшки", food: "🍔 Їжа",
-  fun: "🎬 Розваги", sport: "⚽ Спорт", other: "📦 Інше",
+  fun: "🎬 Розваги", other: "📦 Інше",
 };
 const DEFAULT_FAV = ["finance", "goods", "people", "events", "fashion"];
 const IDEA = {
@@ -39,7 +39,7 @@ const IDEA = {
 // Ключові слова для запасної класифікації (коли AI недоступний)
 const KW = [
   ["crypto", /\b(bitcoin|btc|crypto|ethereum|eth|solana|dogecoin|xrp|memecoin|token|coinbase|binance)\b/],
-  ["sport", /\b(vs|nfl|nba|mlb|nhl|ufc|wwe|ncaa|football|soccer|basketball|baseball|hockey|playoffs?|match|score|coach|quarterback|bowl|league|cup|grand prix|f1|tennis|golf)\b/],
+  ["sport", /\b(vs|nfl|nba|mlb|nhl|ufc|wwe|ncaa|football|soccer|basketball|baseball|hockey|playoffs?|match|score|coach|quarterback|bowl|league|cup|grand prix|f1|tennis|golf|waived|traded|roster|touchdown|injury report|draft|steelers|cowboys|eagles|chiefs|lakers|yankees|dodgers|celtics|warriors)\b/],
   ["finance", /\b(stocks?|shares|market|fed|interest rates?|earnings|ipo|nasdaq|dow|s&p|bank|inflation|mortgage|tariffs?|economy|jobs report|gold price|oil price)\b/],
   ["fun", /\b(movie|film|series|season|episode|album|song|trailer|netflix|hbo|disney|show|concert|tour|grammy|oscars?|awards?|actor|actress|singer|rapper|anime)\b/],
   ["tech", /\b(iphone|ipad|apple|google|ai|chatgpt|openai|gemini|android|samsung|app|outage|nvidia|microsoft|windows|update|meta|x\.com|tiktok)\b/],
@@ -150,8 +150,11 @@ function parseTrends(xml) {
   }
   return items;
 }
+const SPORT_CYR = /(футбол|матч|ліга чемп|лига чемп|чемпіонат|чемпионат|збірн|сборн|динамо|шахтар|шахтер|біатлон|биатлон|бокс|усик|теніс|теннис|хокей|хоккей|баскетбол|олімпі|олимпи)/;
+const isSport = (x) => x.cat === "sport";
 function kwCat(text) {
   const t = " " + text.toLowerCase() + " ";
+  if (SPORT_CYR.test(t)) return "sport";
   for (const [c, re] of KW) if (re.test(t)) return c;
   return "other";
 }
@@ -177,7 +180,7 @@ async function gTrends(env, geo = "US", fromCron = false) {
     if (Array.isArray(res)) {
       for (const r of res) {
         const x = miss[r?.i];
-        if (x && r.uk) ai[x.q] = { uk: String(r.uk).slice(0, 90), why: String(r.why || "").slice(0, 220), cat: CAT[r.cat] ? r.cat : null, idea: String(r.idea || "").slice(0, 200) };
+        if (x && r.uk) ai[x.q] = { uk: String(r.uk).slice(0, 90), why: String(r.why || "").slice(0, 220), cat: CAT[r.cat] || r.cat === "sport" ? r.cat : null, idea: String(r.idea || "").slice(0, 200) };
       }
       const keep = {};
       for (const x of items) if (ai[x.q]) keep[x.q] = ai[x.q];
@@ -256,12 +259,38 @@ async function coins(env) {
     }));
   });
 }
-async function stocks(env) {
-  return cached(env, "stocks", 1200, async () => {
-    const j = await getJSON("https://api.stocktwits.com/api/2/trending/symbols.json", {}, 300);
-    const L = (j?.symbols || []).filter((s) => s.instrument_class !== "Crypto").slice(0, 10);
-    const why = await translate(env, L.map((s) => (s.trends?.summary || "").slice(0, 400)));
-    return L.map((s, i) => ({ sym: s.symbol, title: s.title, why: why[i], url: `https://stocktwits.com/symbol/${s.symbol}` }));
+async function movers(env) {
+  if (!env.ALPHAVANTAGE_KEY) return [];
+  // безкоштовно 25 запитів на добу → кеш 2 год
+  return cached(env, "movers", 7200, async () => {
+    const j = await getJSON(`https://www.alphavantage.co/query?function=TOP_GAINERS_LOSERS&apikey=${env.ALPHAVANTAGE_KEY}`, {}, 600);
+    if (!j?.top_gainers) { console.log("AlphaVantage", JSON.stringify(j || {}).slice(0, 200)); return []; }
+    const norm = (L, kind) => (L || []).map((x) => ({ kind, t: x.ticker, price: +x.price, chg: parseFloat(x.change_percentage), vol: +x.volume }))
+      .filter((x) => x.price >= 1 && x.vol >= 500000 && /^[A-Z.]{1,5}$/.test(x.t));
+    return [...norm(j.top_gainers, "up").slice(0, 6), ...norm(j.top_losers, "down").slice(0, 4), ...norm(j.most_actively_traded, "active").slice(0, 6)];
+  });
+}
+async function fnews(env) {
+  if (!env.FINNHUB_KEY) return [];
+  return cached(env, "fnews", 1800, async () => {
+    const j = await getJSON(`https://finnhub.io/api/v1/news?category=general&token=${env.FINNHUB_KEY}`, {}, 600);
+    const L = (Array.isArray(j) ? j : []).slice(0, 6);
+    const tt = await translate(env, L.map((n) => n.headline));
+    return L.map((n, i) => ({ t: tt[i], src: n.source, url: n.url, ts: (n.datetime || 0) * 1000 }));
+  });
+}
+async function fcal(env) {
+  if (!env.FINNHUB_KEY) return [];
+  return cached(env, "fcal", 21600, async () => {
+    const d0 = new Date().toISOString().slice(0, 10);
+    const d7 = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+    const d14 = new Date(Date.now() + 14 * 864e5).toISOString().slice(0, 10);
+    const ipo = await getJSON(`https://finnhub.io/api/v1/calendar/ipo?from=${d0}&to=${d14}&token=${env.FINNHUB_KEY}`, {}, 3600);
+    const ern = await getJSON(`https://finnhub.io/api/v1/calendar/earnings?from=${d0}&to=${d7}&token=${env.FINNHUB_KEY}`, {}, 3600);
+    const ipos = (ipo?.ipoCalendar || []).filter((x) => x.name).slice(0, 5).map((x) => ({ kind: "ipo", date: x.date, name: x.name, sym: x.symbol || "", price: x.price || "", ex: x.exchange || "" }));
+    const earn = (ern?.earningsCalendar || []).filter((x) => x.revenueEstimate).sort((a, b) => b.revenueEstimate - a.revenueEstimate)
+      .slice(0, 8).map((x) => ({ kind: "earn", date: x.date, sym: x.symbol, rev: x.revenueEstimate, hour: x.hour }));
+    return [...ipos, ...earn, { kind: "stamp" }];
   });
 }
 async function poly(env) {
@@ -334,7 +363,7 @@ async function music(env) {
 async function view(env, key) {
   if (key === "us" || key === "ua") {
     const geo = key.toUpperCase();
-    const L = (await gTrends(env, geo)).slice(0, 8);
+    const L = (await gTrends(env, geo)).filter((x) => !isSport(x)).slice(0, 8);
     return pack(`🔥 <b>Google Тренди ${geo === "UA" ? "🇺🇦 Україна" : "🇺🇸 США"}</b> · що зараз шукають найбільше`, L.map((x) => fmtTrend(x, geo)));
   }
   if (key.startsWith("cat_")) {
@@ -354,10 +383,21 @@ async function view(env, key) {
       "\n\n⚠️ Це найпопулярніші пошуки, а не торговий сигнал.";
   }
   if (key === "stocks") {
-    const L = await stocks(env);
-    return pack("📈 <b>Акції, про які зараз говорять трейдери</b> (StockTwits)",
-      L.map((s, i) => `${i + 1}. <b>$${esc(s.sym)}</b> — ${esc(s.title)}\n${s.why ? "📰 " + esc(s.why) + "\n" : ""}<a href="${s.url}">обговорення →</a>`),
-      "⚠️ Це обговорення натовпу, а не порада купувати.");
+    if (!env.ALPHAVANTAGE_KEY && !env.FINNHUB_KEY) return "📈 Акції: додай секрети ALPHAVANTAGE_KEY і/або FINNHUB_KEY у Cloudflare.";
+    const [mv, nw, cal] = await Promise.all([movers(env), fnews(env), fcal(env)]);
+    const tv = (t) => `<a href="https://www.tradingview.com/symbols/${esc(t)}/">$${esc(t)}</a>`;
+    const line = (x) => `• ${tv(x.t)} ${pct(x.chg)} · $${x.price.toFixed(2)} · обсяг ${num(x.vol)}`;
+    const P = ["📈 <b>Акції США</b> · що зараз рухається"];
+    const g = mv.filter((x) => x.kind === "up"), l = mv.filter((x) => x.kind === "down"), a = mv.filter((x) => x.kind === "active");
+    if (g.length) P.push("🚀 <b>Лідери росту за день</b>\n" + g.map(line).join("\n"));
+    if (l.length) P.push("📉 <b>Лідери падіння</b>\n" + l.map(line).join("\n"));
+    if (a.length) P.push("🔥 <b>Найактивніші (обсяг)</b>\n" + a.map(line).join("\n"));
+    if (!mv.length && env.ALPHAVANTAGE_KEY) P.push("🚀 Лідери росту: Alpha Vantage зараз не відповів (ліміт 25 запитів на добу). Спробуй пізніше.");
+    if (nw.length) P.push("📰 <b>Новини ринку</b>\n" + nw.slice(0, 5).map((n) => `• <a href="${esc(n.url)}">${esc(n.t)}</a> <i>(${esc(n.src)})</i>`).join("\n"));
+    const ipo = cal.filter((x) => x.kind === "ipo"), earn = cal.filter((x) => x.kind === "earn");
+    if (ipo.length) P.push("🆕 <b>IPO найближчі 2 тижні</b>\n" + ipo.map((x) => `• ${esc(x.date)} — <b>${esc(x.name)}</b>${x.sym ? " ($" + esc(x.sym) + ")" : ""}${x.price ? " · $" + esc(x.price) : ""}`).join("\n"));
+    if (earn.length) P.push("📅 <b>Звіти великих компаній цього тижня</b>\n" + earn.map((x) => `• ${esc(x.date)} — ${tv(x.sym)}${x.hour === "bmo" ? " (до відкриття)" : x.hour === "amc" ? " (після закриття)" : ""}`).join("\n"));
+    return (P.join("\n\n") + "\n\n⚠️ Це інформація про рух ринку, а не порада купувати.").slice(0, 4090);
   }
   if (key === "poly") {
     const L = await poly(env);
@@ -393,12 +433,14 @@ async function view(env, key) {
   return "Не зрозумів команду.";
 }
 async function overview(env) {
-  const [tr, mm, st, pm, bs] = await Promise.all([gTrends(env, "US"), memes(env), stocks(env), poly(env), bsky(env)]);
+  const [tr, mm, mv, pm, bs] = await Promise.all([gTrends(env, "US"), memes(env), movers(env), poly(env), bsky(env)]);
   const parts = [`🌅 <b>Огляд зараз</b> · ${new Date().toLocaleString("uk-UA", { timeZone: "America/New_York", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" })}`];
-  if (tr.length) parts.push("🔥 <b>Google США</b>\n" + tr.slice(0, 5).map((x) => `• <b>${esc(x.uk || x.q)}</b> — ${num(x.traffic)}+${x.why ? ". " + esc(x.why) : ""}`).join("\n"));
+  const trn = tr.filter((x) => !isSport(x));
+  if (trn.length) parts.push("🔥 <b>Google США</b>\n" + trn.slice(0, 5).map((x) => `• <b>${esc(x.uk || x.q)}</b> — ${num(x.traffic)}+${x.why ? ". " + esc(x.why) : ""}`).join("\n"));
   const hot = mm.filter((m) => m.ageH <= 24 * 7).slice(0, 3);
   if (hot.length) parts.push("🐸 <b>Мемкоїни</b>\n" + hot.map((m) => `• <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу, обсяг ${usd(m.vol)}`).join("\n"));
-  if (st.length) parts.push("📈 <b>Акції в обговоренні</b>\n" + st.slice(0, 3).map((s) => `• <b>$${esc(s.sym)}</b> — ${esc(s.title)}`).join("\n"));
+  const up = mv.filter((x) => x.kind === "up").slice(0, 3);
+  if (up.length) parts.push("📈 <b>Акції — лідери росту</b>\n" + up.map((x) => `• <b>$${esc(x.t)}</b> ${pct(x.chg)} · $${x.price.toFixed(2)}`).join("\n"));
   if (pm.length) parts.push("🎲 <b>Polymarket</b>\n" + pm.slice(0, 3).map((m) => `• ${esc(m.q)} — «Так» ${m.yes != null ? Math.round(m.yes) + "%" : "—"}`).join("\n"));
   if (bs.length) parts.push("🦋 <b>Bluesky</b>\n" + bs.slice(0, 3).map((t) => `• ${esc(t.t)}`).join("\n"));
   return parts.join("\n\n").slice(0, 4000);
@@ -420,7 +462,7 @@ const edit = (env, chat, mid, text, kb) => tg(env, "editMessageText", { chat_id:
 
 async function settings(env) {
   const s = await kvJSON(env, "settings", {});
-  return { fav: s.fav || [...DEFAULT_FAV], alerts: s.alerts !== false, memeAlerts: s.memeAlerts !== false };
+  return { fav: (s.fav || [...DEFAULT_FAV]).filter((c) => CAT[c]), alerts: s.alerts !== false, memeAlerts: s.memeAlerts !== false };
 }
 const rows = (btns, n) => { const r = []; for (let i = 0; i < btns.length; i += n) r.push(btns.slice(i, i + n)); return r; };
 function mainKb(s) {
@@ -428,7 +470,7 @@ function mainKb(s) {
     [{ text: "🌅 Огляд зараз", callback_data: "v:overview" }],
     [{ text: "🔥 Google 🇺🇸 США", callback_data: "v:us" }, { text: "🔥 Google 🇺🇦 Україна", callback_data: "v:ua" }],
     ...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "⭐" : "") + CAT[c], callback_data: "v:cat_" + c })), 3),
-    [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "🪙 Крипта", callback_data: "v:coins" }],
+    [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "🪙 CoinGecko", callback_data: "v:coins" }],
     [{ text: "📈 Акції", callback_data: "v:stocks" }, { text: "🎲 Polymarket", callback_data: "v:poly" }],
     [{ text: "🦋 Bluesky", callback_data: "v:bsky" }, { text: "🧑‍💻 Hacker News", callback_data: "v:hn" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
     [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
@@ -493,7 +535,7 @@ async function cron(env) {
   if (s.alerts) {
     for (const x of tr) {
       if (out.length >= 5) break;
-      if (s.fav.includes(x.cat) && x.traffic >= TREND_MIN && !sent["t:" + x.q]) { out.push(fmtTrend(x)); sent["t:" + x.q] = now; }
+      if (!isSport(x) && s.fav.includes(x.cat) && x.traffic >= TREND_MIN && !sent["t:" + x.q]) { out.push(fmtTrend(x)); sent["t:" + x.q] = now; }
     }
   }
   if (s.memeAlerts) {
