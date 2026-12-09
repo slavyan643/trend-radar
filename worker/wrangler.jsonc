@@ -1,4 +1,4 @@
-// TREND RADAR v1.4 — налаштування Cloudflare Worker
+// TREND RADAR v1.5 — налаштування Cloudflare Worker
 {
   "name": "trend-radar-bot",
   "main": "src/index.js",

@@ -1,10 +1,10 @@
-// TREND RADAR v1.4 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v1.5 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.4";
-const UA = { "User-Agent": "TrendRadar/1.4 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v1.5";
+const UA = { "User-Agent": "TrendRadar/1.5 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
 // Пороги сповіщень
@@ -19,6 +19,23 @@ const EARLY_MAX_AGE_H = 6, EARLY_LIQ = 20000, EARLY_VOL_H1 = 20000, EARLY_BUYERS
 const INTEREST_MAX_CHG = 10;
 // Ф'ючерси OKX: відкритий інтерес +25% за ~4 год, ціна змінилась не більше ±3%, OI від $3 млн
 const OI_GROWTH = 25, OI_MAX_PRICE = 3, OI_MIN_USD = 3e6;
+// Накопичення: обсяг за добу в 2.5+ рази вищий, ніж добу тому, ціна змінилась не більше ±5%, капа від $50 млн
+const ACC_VOL_X = 2.5, ACC_MAX_PRICE = 5, ACC_MIN_MCAP = 5e7;
+// Polymarket крипто: ймовірність змінилась на 15+ п.п. за добу при обсязі від $50 тис.
+const POLY_JUMP = 15, POLY_MIN_VOL = 50000;
+// Репозиторії великих крипто-проєктів для відстеження релізів
+const DEV_REPOS = [
+  ["Bitcoin", "bitcoin/bitcoin"], ["Ethereum", "ethereum/go-ethereum"], ["Solana", "anza-xyz/agave"], ["XRP", "XRPLF/rippled"],
+  ["Cardano", "IntersectMBO/cardano-node"], ["Dogecoin", "dogecoin/dogecoin"], ["Polkadot", "paritytech/polkadot-sdk"],
+  ["Avalanche", "ava-labs/avalanchego"], ["NEAR", "near/nearcore"], ["Aptos", "aptos-labs/aptos-core"], ["Sui", "MystenLabs/sui"],
+  ["Cosmos", "cosmos/gaia"], ["TON", "ton-blockchain/ton"], ["TRON", "tronprotocol/java-tron"], ["Chainlink", "smartcontractkit/chainlink"],
+  ["Litecoin", "litecoin-project/litecoin"], ["Stellar", "stellar/stellar-core"], ["Hedera", "hashgraph/hedera-services"],
+  ["Filecoin", "filecoin-project/lotus"], ["Arbitrum", "OffchainLabs/nitro"], ["Optimism", "ethereum-optimism/optimism"],
+  ["zkSync", "matter-labs/zksync-era"], ["Sei", "sei-protocol/sei-chain"], ["Celestia", "celestiaorg/celestia-node"],
+  ["Algorand", "algorand/go-algorand"], ["MultiversX", "multiversx/mx-chain-go"], ["Zcash", "zcash/zcash"],
+  ["Monero", "monero-project/monero"], ["Kaspa", "kaspanet/rusty-kaspa"], ["BNB Chain", "bnb-chain/bsc"],
+];
+const STABLE = /^(usdt|usdc|dai|fdusd|usde|tusd|pyusd|usds|busd|frax|usd1|rlusd|eurc|xaut|paxg|wbtc|weth|steth|wsteth|cbbtc|weeth|susde|bsc-usd|usdd|gusd|lusd)$/;
 
 const CAT = {
   finance: "💰 Фінанси", goods: "🛍 Товари", people: "👤 Люди", events: "📰 Події", fashion: "👗 Мода",
@@ -374,7 +391,7 @@ async function hn(env) {
 async function gh(env) {
   return cached(env, "gh", 3600, async () => {
     const d = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
-    const j = await getJSON(`https://api.github.com/search/repositories?q=created:>${d}&sort=stars&order=desc&per_page=10`, { Accept: "application/vnd.github+json" }, 600);
+    const j = await getJSON(`https://api.github.com/search/repositories?q=created:>${d}&sort=stars&order=desc&per_page=10`, { Accept: "application/vnd.github+json", ...(env.GITHUB_TOKEN ? { Authorization: "Bearer " + env.GITHUB_TOKEN } : {}) }, 600);
     const L = j?.items || [];
     const ds = await translate(env, L.map((r) => (r.description || "").slice(0, 160)));
     return L.map((r, i) => ({ name: r.full_name, desc: ds[i], stars: r.stargazers_count, url: r.html_url }));
@@ -482,6 +499,79 @@ async function interestCheck(env) {
 }
 const fmtInterest = (c) => `👀 <b>${esc(c.name)}</b> (${esc(c.sym)}) — ${c.newcomer ? "щойно потрапила в тренд" : "швидко піднімається в тренді"} CoinGecko (#${c.rank}), а ціна за добу лише ${pct(c.ch)}\n    люди вже шукають, росту ще немає · капа #${c.mcap || "—"} · <a href="${c.url}">монета →</a>`;
 
+// ---------- Накопичення: обсяг росте, ціна стоїть (CoinGecko markets) ----------
+async function marketsSnapshot(env) {
+  const j = await getJSON("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=volume_desc&per_page=250&page=1&price_change_percentage=24h", {}, 300);
+  if (!Array.isArray(j) || !j.length) return null;
+  const d = {};
+  for (const c of j) {
+    if (!(c.market_cap >= ACC_MIN_MCAP) || STABLE.test(c.symbol) || /wrapped|bridged|staked|usd|dollar|euro|gold|tokenized|stock/i.test(c.name)) continue;
+    d[c.id] = [Math.round(c.total_volume), Math.round(c.market_cap), +(c.price_change_percentage_24h || 0).toFixed(1), String(c.symbol).toUpperCase(), c.name];
+  }
+  const hist = await kvJSON(env, "mk:hist", []);
+  hist.push({ ts: Date.now(), d });
+  while (hist.length > 14) hist.shift();
+  await env.KV.put("mk:hist", JSON.stringify(hist));
+  return hist;
+}
+function accChanges(hist) {
+  if (!hist || !hist.length) return { list: [], hours: 0 };
+  const now = hist[hist.length - 1];
+  const old = [...hist].reverse().find((h) => now.ts - h.ts >= 20 * 36e5);
+  const list = [];
+  for (const [id, [vol, mcap, chg, sym, name]] of Object.entries(now.d)) {
+    const o = old?.d[id];
+    const volX = o && o[0] ? vol / o[0] : null;
+    list.push({ id, sym, name, vol, mcap, chg, volX, turn: vol / mcap });
+  }
+  if (old) list.sort((a, b) => (b.volX || 0) - (a.volX || 0));
+  else list.sort((a, b) => b.turn - a.turn);
+  return { list, hours: old ? Math.round((now.ts - old.ts) / 36e5) : 0 };
+}
+const fmtAcc = (x) => `• <a href="https://www.coingecko.com/en/coins/${x.id}">${esc(x.name)}</a> (${esc(x.sym)}) — обсяг ${x.volX ? "×" + x.volX.toFixed(1) + " за добу" : usd(x.vol) + " (" + Math.round(x.turn * 100) + "% від капи)"} · ціна ${pct(x.chg)} · капа ${usd(x.mcap)}`;
+
+// ---------- Polymarket: крипто-ставки ----------
+async function polyCrypto(env, fresh = false) {
+  const load = async () => {
+    const j = await getJSON("https://gamma-api.polymarket.com/markets?tag_id=21&closed=false&order=volume24hr&ascending=false&limit=15", {}, 300);
+    return (Array.isArray(j) ? j : []).map((m) => {
+      let yes = null;
+      try { yes = parseFloat(JSON.parse(m.outcomePrices)[0]) * 100; } catch {}
+      return { id: m.id, q: m.question, yes, vol: +m.volume24hr || 0, chg: m.oneDayPriceChange != null ? m.oneDayPriceChange * 100 : null,
+        url: `https://polymarket.com/event/${m.events?.[0]?.slug || m.slug}` };
+    });
+  };
+  if (fresh) return load();
+  return cached(env, "polyc", 1200, async () => {
+    const L = await load();
+    const qs = await translate(env, L.map((m) => m.q));
+    return L.map((m, i) => ({ ...m, q: qs[i] }));
+  });
+}
+const fmtPoly = (m) => `<b>${esc(m.q)}</b>\n📊 «Так» ${m.yes != null ? Math.round(m.yes) + "%" : "—"}${m.chg != null ? ` (${m.chg >= 0 ? "+" : ""}${m.chg.toFixed(1)} п.п. за добу)` : ""} · обсяг за добу ${usd(m.vol)}\n<a href="${m.url}">ринок →</a>`;
+
+// ---------- Розробка: нові релізи великих крипто-проєктів (GitHub) ----------
+async function devCheck(env) {
+  const st = await kvJSON(env, "gh:rel", { i: 0, r: {} });
+  const found = [];
+  const h = { Accept: "application/vnd.github+json", ...(env.GITHUB_TOKEN ? { Authorization: "Bearer " + env.GITHUB_TOKEN } : {}) };
+  const batch = [];
+  for (let k = 0; k < 15; k++) batch.push(DEV_REPOS[(st.i + k) % DEV_REPOS.length]);
+  st.i = (st.i + 15) % DEV_REPOS.length;
+  await Promise.all(batch.map(async ([coin, repo]) => {
+    const j = await getJSON(`https://api.github.com/repos/${repo}/releases?per_page=1`, h, 600);
+    const r = Array.isArray(j) ? j[0] : null;
+    if (!r?.tag_name) return;
+    const prev = st.r[repo];
+    const rec = { coin, tag: r.tag_name, pre: !!r.prerelease || /testnet|devnet|rc|alpha|beta/i.test(r.tag_name), ts: Date.parse(r.published_at) || Date.now(), url: r.html_url };
+    if (prev && prev.tag !== rec.tag) found.push({ repo, ...rec });
+    st.r[repo] = rec;
+  }));
+  await env.KV.put("gh:rel", JSON.stringify(st));
+  return found;
+}
+const fmtDev = (x) => `🛠 <b>${esc(x.coin)}</b> — реліз <a href="${x.url}">${esc(x.tag)}</a>${x.pre ? " (тестовий)" : ""} · ${ago(x.ts)}`;
+
 // ---------- Екрани ----------
 async function view(env, key) {
   if (key === "us" || key === "ua") {
@@ -513,17 +603,37 @@ async function view(env, key) {
   }
   if (key === "listings") {
     const st = await kvJSON(env, "listings", { log: [] });
-    if (!st.log.length) return "🏦 <b>Нові лістинги Coinbase / Kraken</b>\n\nПоки нових не було. Бот перевіряє списки бірж щогодини і одразу надішле сповіщення.";
+    if (!st.log.length) return "🏦 <b>Нові лістинги Coinbase / Kraken</b>\n\nПоки нових не було. Бот перевіряє списки бірж кожні 2 год і одразу надішле сповіщення.";
     return "🏦 <b>Нові лістинги Coinbase / Kraken</b>\n\n" + st.log.slice(0, 15).map((x) => `• ${ago(x.ts)} — <b>${esc(x.sym)}</b> на ${x.ex} · <a href="${x.url}">торгівля →</a>`).join("\n");
   }
   if (key === "oi") {
     const ch = oiChanges(await kvJSON(env, "oi:hist", []));
-    if (!ch.length) return "📊 <b>Ф'ючерси OKX</b>\n\nЗбираю історію відкритого інтересу. Перші дані будуть приблизно через 2–4 год.";
+    if (!ch.length) return "📊 <b>Ф'ючерси OKX</b>\n\nЗбираю історію відкритого інтересу. Перші дані будуть приблизно через 4 год.";
     const quiet = ch.filter((x) => Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 8);
     return `📊 <b>Ф'ючерси OKX</b> · зміна за ~${Math.round(ch[0].hours)} год\n\n` +
       "🎯 <b>OI росте, ціна стоїть</b> (набирають позиції)\n" + (quiet.map(fmtOi).join("\n") || "• зараз немає") +
       "\n\n🔥 <b>Найбільший ріст OI</b>\n" + ch.slice(0, 8).map(fmtOi).join("\n") +
       "\n\n💡 OI — сума відкритих угод. Ріст OI при стоячій ціні часто передує сильному руху, але напрямок невідомий.";
+  }
+  if (key === "acc") {
+    const { list, hours } = accChanges(await kvJSON(env, "mk:hist", []));
+    if (!list.length) return "🧲 <b>Накопичення</b>\n\nЗбираю дані по топ-250 монетах. Перші результати будуть протягом 2 год, повне порівняння «добу тому» — через ~24 год.";
+    const quiet = list.filter((x) => Math.abs(x.chg) <= ACC_MAX_PRICE).slice(0, 10);
+    return `🧲 <b>Накопичення</b> · обсяг росте, ціна стоїть\n${hours ? `Порівняння з тим, що було ~${hours} год тому` : "Історії ще мало, тому поки сортую за обсягом відносно капіталізації"}\n\n` +
+      (quiet.map(fmtAcc).join("\n") || "• зараз немає") +
+      "\n\n💡 Великий обсяг при стоячій ціні часто означає, що хтось великий набирає або скидає позицію. Напрямок наперед невідомий.";
+  }
+  if (key === "polyc") {
+    const L = (await polyCrypto(env)).slice(0, 10);
+    return pack("🎲 <b>Polymarket · крипто</b> · на що ставлять гроші", L.map((m, i) => `${i + 1}. ` + fmtPoly(m)),
+      "💡 Ціна «Так» = ймовірність, яку натовп закладає грошима.");
+  }
+  if (key === "dev") {
+    const st = await kvJSON(env, "gh:rel", { r: {} });
+    const L = Object.values(st.r).sort((a, b) => b.ts - a.ts).slice(0, 15);
+    if (!L.length) return "🛠 <b>Розробка крипто-проєктів</b>\n\nЗбираю релізи з GitHub. Перші дані будуть протягом 2 год.";
+    return "🛠 <b>Розробка крипто-проєктів</b> · останні релізи на GitHub\n\n" + L.map(fmtDev).join("\n") +
+      "\n\n💡 Великі оновлення мереж часто йдуть перед анонсами й ростом інтересу.";
   }
   if (key === "coins") {
     const L = await coins(env);
@@ -615,6 +725,9 @@ const ALERTS = {
   interestAlerts: "👀 CoinGecko: шукають, ціна стоїть",
   listAlerts: "🏦 Нові лістинги Coinbase/Kraken",
   oiAlerts: "📊 Ф'ючерси: OI росте, ціна стоїть",
+  accAlerts: "🧲 Накопичення: обсяг росте, ціна стоїть",
+  polyAlerts: "🎲 Крипто-ставки: різка зміна ймовірності",
+  devAlerts: "🛠 Нові релізи великих мереж",
 };
 async function settings(env) {
   const s = await kvJSON(env, "settings", {});
@@ -630,6 +743,7 @@ function mainKb(s) {
     ...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "⭐" : "") + CAT[c], callback_data: "v:cat_" + c })), 3),
     [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "🚀 DexScreener", callback_data: "v:dex" }, { text: "🪙 CoinGecko", callback_data: "v:coins" }],
     [{ text: "🏦 Лістинги", callback_data: "v:listings" }, { text: "📊 Ф'ючерси OKX", callback_data: "v:oi" }],
+    [{ text: "🧲 Накопичення", callback_data: "v:acc" }, { text: "🎲 Крипто-ставки", callback_data: "v:polyc" }, { text: "🛠 Розробка", callback_data: "v:dev" }],
     [{ text: "📈 Акції", callback_data: "v:stocks" }, { text: "🎲 Polymarket", callback_data: "v:poly" }],
     [{ text: "🦋 Bluesky", callback_data: "v:bsky" }, { text: "🧑‍💻 Hacker News", callback_data: "v:hn" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
     [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
@@ -688,7 +802,7 @@ async function handleUpdate(env, u) {
 
 // ---------- Сповіщення (cron кожні 30 хв) ----------
 // Важкі перевірки чергуються, щоб не перевищити ліміти безкоштовного Cloudflare:
-// лістинги — у парні півгодини, ф'ючерси OKX — у непарні (кожна раз на годину).
+// по черзі кожні 30 хв: лістинги → ф'ючерси OKX → накопичення → релізи GitHub (кожна раз на 2 год).
 async function cron(env) {
   const s = await settings(env);
   const sent = await kvJSON(env, "sent", {});
@@ -720,10 +834,26 @@ async function cron(env) {
     const L = await interestCheck(env);
     if (s.interestAlerts) for (const c of L.slice(0, 3)) add("i:" + c.id, fmtInterest(c));
   });
-  const slot = Math.floor(now / 18e5) % 2;
+  await safe("poly", async () => {
+    if (!s.polyAlerts) return;
+    const hits = (await polyCrypto(env, true)).filter((m) => m.chg != null && Math.abs(m.chg) >= POLY_JUMP && m.vol >= POLY_MIN_VOL && !sent["p:" + m.id]).slice(0, 3);
+    if (!hits.length) return;
+    const qs = await translate(env, hits.map((m) => m.q));
+    hits.forEach((m, i) => add("p:" + m.id, "🎲 <b>Крипто-ставки: різко змінилась ймовірність</b>\n" + fmtPoly({ ...m, q: qs[i] })));
+  });
+  const slot = Math.floor(now / 18e5) % 4;
   if (slot === 0) await safe("listings", async () => {
     const L = await listingsCheck(env);
     if (s.listAlerts) for (const f of L.slice(0, 5)) add("l:" + f.ex + f.sym, `🏦 <b>Новий лістинг на ${f.ex}</b>: <b>${esc(f.sym)}</b>\nЛістинг на великій біржі часто дає різкий ріст інтересу й обсягу. <a href="${f.url}">торгівля →</a>`);
+  });
+  if (slot === 2) await safe("acc", async () => {
+    const { list, hours } = accChanges(await marketsSnapshot(env));
+    if (s.accAlerts && hours) for (const x of list.filter((x) => x.volX >= ACC_VOL_X && Math.abs(x.chg) <= ACC_MAX_PRICE).slice(0, 3))
+      add("a:" + x.id, `🧲 <b>Накопичення</b>: обсяг різко виріс, а ціна стоїть\n${fmtAcc(x)}\nЧасто хтось великий набирає або скидає позицію. Напрямок невідомий.`);
+  });
+  if (slot === 3) await safe("dev", async () => {
+    const L = await devCheck(env);
+    if (s.devAlerts) for (const x of L.filter((x) => !x.pre).slice(0, 3)) add("d:" + x.repo + x.tag, fmtDev(x) + "\nНове оновлення мережі — часто привід для новин і росту інтересу.");
   });
   if (slot === 1) await safe("oi", async () => {
     const ch = oiChanges(await okxSnapshot(env));
