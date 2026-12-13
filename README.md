@@ -1,4 +1,4 @@
-# TREND RADAR v1.7 — Радар хайпу (Telegram-бот на Cloudflare)
+# TREND RADAR v1.8 — Радар хайпу (Telegram-бот на Cloudflare)
 
 Код бота — у папці `worker`. Cloudflare сам розгортає його з GitHub після кожної зміни.
 

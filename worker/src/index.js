@@ -1,11 +1,12 @@
-// TREND RADAR v1.7 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v1.8 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.7";
-const UA = { "User-Agent": "TrendRadar/1.7 (personal, non-commercial)" };
-const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const VERSION = "TREND RADAR v1.8";
+const UA = { "User-Agent": "TrendRadar/1.8 (personal, non-commercial)" };
+const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
+const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
 // Пороги сповіщень
 const TREND_MIN = 20000;       // Google: від 20 тис. пошуків
@@ -133,10 +134,16 @@ async function cached(env, key, ttl, fn) {
 }
 
 // ---------- Workers AI ----------
-async function aiJSON(env, prompt, maxTokens = 2500) {
+// Безкоштовний ліміт Workers AI — 10 000 «нейронів» на добу. Якщо він вичерпаний (помилка 4006),
+// бот до кінця доби (UTC) не звертається до AI і показує оригінальний текст.
+let AI_OFF = null;
+const aiDay = () => new Date().toISOString().slice(0, 10);
+async function aiJSON(env, prompt, maxTokens = 2500, model = AI_MODEL) {
   if (!env.AI) return null;
+  if (AI_OFF === null) AI_OFF = (await env.KV.get("ai:off")) === aiDay();
+  if (AI_OFF) return null;
   try {
-    const r = await env.AI.run(AI_MODEL, {
+    const r = await env.AI.run(model, {
       messages: [
         { role: "system", content: "You are a precise assistant. Reply with ONLY valid JSON, no comments, no markdown." },
         { role: "user", content: prompt },
@@ -149,16 +156,29 @@ async function aiJSON(env, prompt, maxTokens = 2500) {
     if (a < 0 || b < a) return null;
     return JSON.parse(txt.slice(a, b + 1));
   } catch (e) {
-    console.log("AI error", String(e));
+    console.log("AI error", String(e).slice(0, 200));
+    if (/4006|daily free allocation/i.test(String(e))) { AI_OFF = true; await env.KV.put("ai:off", aiDay(), { expirationTtl: 2 * 86400 }); }
     return null;
   }
 }
+// Переклад з кешем: однакові рядки не перекладаються вдруге (кеш на 7 днів), дешевою моделлю
 async function translate(env, texts) {
   if (!texts.length) return texts;
-  const out = await aiJSON(env,
-    "Translate each string to Ukrainian. Keep names, tickers, brands and product names unchanged. " +
-    "Be short and natural. Return ONLY a JSON array of strings with the same length and order.\n" + JSON.stringify(texts));
-  return Array.isArray(out) && out.length === texts.length ? out.map((x, i) => String(x || texts[i])) : texts;
+  const cache = await kvJSON(env, "tr:cache", {});
+  const key = (t) => String(t).slice(0, 300);
+  const miss = [...new Set(texts.filter((t) => t && cache[key(t)] == null))];
+  if (miss.length) {
+    const out = await aiJSON(env,
+      "Translate each string to Ukrainian. Keep names, tickers, brands and product names unchanged. " +
+      "Be short and natural. Return ONLY a JSON array of strings with the same length and order.\n" + JSON.stringify(miss), 2000, AI_SMALL);
+    if (Array.isArray(out) && out.length === miss.length) {
+      const now = Date.now();
+      miss.forEach((t, i) => { cache[key(t)] = [String(out[i] || t), now]; });
+      const ent = Object.entries(cache).filter(([, v]) => now - v[1] < 7 * 864e5).sort((a, b) => b[1][1] - a[1][1]).slice(0, 800);
+      await env.KV.put("tr:cache", JSON.stringify(Object.fromEntries(ent)));
+    }
+  }
+  return texts.map((t) => (t && cache[key(t)] ? cache[key(t)][0] : t));
 }
 
 // ---------- Google Trends (Trending Now RSS) ----------
@@ -193,7 +213,7 @@ async function gTrends(env, geo = "US", fromCron = false) {
   const items = parseTrends(xml);
   const aiKey = "ai:" + geo;
   const ai = await kvJSON(env, aiKey, {});
-  const miss = items.filter((x) => !ai[x.q]).slice(0, 25);
+  const miss = items.filter((x) => !ai[x.q]).slice(0, 15);
   if (miss.length) {
     const lang = geo === "UA" ? "Ukrainian/Russian" : "English";
     const res = await aiJSON(env,
@@ -350,7 +370,7 @@ async function movers(env) {
 }
 async function fnews(env) {
   if (!env.FINNHUB_KEY) return [];
-  return cached(env, "fnews", 1800, async () => {
+  return cached(env, "fnews", 3600, async () => {
     const j = await getJSON(`https://finnhub.io/api/v1/news?category=general&token=${env.FINNHUB_KEY}`, {}, 600);
     const L = (Array.isArray(j) ? j : []).slice(0, 6);
     const tt = await translate(env, L.map((n) => n.headline));
@@ -372,7 +392,7 @@ async function fcal(env) {
   });
 }
 async function poly(env) {
-  return cached(env, "poly", 1200, async () => {
+  return cached(env, "poly", 3600, async () => {
     const j = await getJSON("https://gamma-api.polymarket.com/markets?order=volume24hr&ascending=false&closed=false&limit=10", {}, 300);
     const L = (j || []).slice(0, 10);
     const qs = await translate(env, L.map((m) => m.question));
@@ -385,7 +405,7 @@ async function poly(env) {
   });
 }
 async function bsky(env) {
-  return cached(env, "bsky", 1200, async () => {
+  return cached(env, "bsky", 3600, async () => {
     const j = await getJSON("https://public.api.bsky.app/xrpc/app.bsky.unspecced.getTrends?limit=10", {}, 300);
     const L = (j?.trends || []).slice(0, 10);
     const tr = await translate(env, L.flatMap((t) => [t.displayName || t.topic, t.description || ""]));
@@ -393,7 +413,7 @@ async function bsky(env) {
   });
 }
 async function hn(env) {
-  return cached(env, "hn", 1800, async () => {
+  return cached(env, "hn", 3600, async () => {
     const ids = ((await getJSON("https://hacker-news.firebaseio.com/v0/topstories.json", {}, 300)) || []).slice(0, 10);
     const L = (await Promise.all(ids.map((id) => getJSON(`https://hacker-news.firebaseio.com/v0/item/${id}.json`, {}, 300)))).filter(Boolean);
     const tt = await translate(env, L.map((s) => s.title));
@@ -554,7 +574,7 @@ async function polyCrypto(env, fresh = false) {
     });
   };
   if (fresh) return load();
-  return cached(env, "polyc", 1200, async () => {
+  return cached(env, "polyc", 3600, async () => {
     const L = await load();
     const qs = await translate(env, L.map((m) => m.q));
     return L.map((m, i) => ({ ...m, q: qs[i] }));
@@ -623,7 +643,16 @@ async function priceFetch(env, sigs, diag = {}) {
     }
     for (const g of gt) if (!out["gt:" + g.ref] && best[g.tok]) out["gt:" + g.ref] = best[g.tok];
   }
-  const missGt = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 60);
+  // без адреси токена (старі сигнали) — DexScreener за адресою пулу; заодно дописуємо адресу токена в сигнал
+  const noTok = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 60);
+  for (let i = 0; i < noTok.length; i += 30) {
+    const j = await getJSON(`https://api.dexscreener.com/latest/dex/pairs/solana/${noTok.slice(i, i + 30).join(",")}`, {}, 60);
+    for (const p of j?.pairs || []) {
+      out["gt:" + p.pairAddress] = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
+      for (const g of gt) if (g.ref === p.pairAddress && !g.tok) g.tok = p.baseToken?.address;
+    }
+  }
+  const missGt = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 30);
   for (let i = 0; i < missGt.length; i += 30) {
     const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${missGt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 60);
     for (const p of j?.data || []) out["gt:" + p.attributes?.address] = { p: +p.attributes?.base_token_price_usd || null, liq: +p.attributes?.reserve_in_usd || null };
@@ -705,6 +734,15 @@ async function trackSignals(env, sigs, now) {
     }
   }
   await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length }));
+  // Якщо джерело цін 3 запуски поспіль не віддало нічого — одне попередження на добу
+  const fail = await kvJSON(env, "diag:fail", { gt: 0, cg: 0, warned: "" });
+  for (const k of ["gt", "cg"]) fail[k] = diag[k] && diag[k][1] >= 5 && diag[k][0] === 0 ? fail[k] + 1 : 0;
+  const bad = ["gt", "cg"].filter((k) => fail[k] >= 3);
+  if (bad.length && fail.warned !== aiDay()) {
+    fail.warned = aiDay();
+    follow.push(`⚠️ <b>Не оновлюються ціни</b>: ${bad.map((k) => (k === "gt" ? "мемкоїни" : "монети")).join(", ")} — джерело не відповідає вже 3 запуски поспіль. Статистика по них тимчасово стоїть.`);
+  }
+  await env.KV.put("diag:fail", JSON.stringify(fail));
   return { follow, mkt: px.mkt };
 }
 
@@ -1316,7 +1354,9 @@ async function cron(env) {
       add("o:" + x.id, `📊 <b>Ф'ючерси OKX: набирають позиції</b>\n${fmtOi(x)} (за ~${Math.round(x.hours)} год)\nВідкритий інтерес різко росте, а ціна стоїть: часто перед сильним рухом. Напрямок невідомий.`,
         { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://www.okx.com/trade-swap/${x.id.toLowerCase()}` });
   });
-  if (s.followAlerts && follow.length) out.push("🎯 <b>Сигнали, що відпрацювали</b>\n" + follow.slice(0, 8).join("\n"));
+  const warns = follow.filter((x) => x.startsWith("⚠️")), wins = follow.filter((x) => !x.startsWith("⚠️"));
+  out.push(...warns);
+  if (s.followAlerts && wins.length) out.push("🎯 <b>Сигнали, що відпрацювали</b>\n" + wins.slice(0, 8).join("\n"));
 
   // Зберігаємо: не більше SIG_MAX записів і не старші за SIG_KEEP_DAYS днів
   sigs = sigs.filter((g) => now - g.ts <= SIG_KEEP_DAYS * 864e5).slice(-SIG_MAX);
