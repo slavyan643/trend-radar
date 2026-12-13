@@ -1,10 +1,10 @@
-// TREND RADAR v1.8 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v1.9 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.8";
-const UA = { "User-Agent": "TrendRadar/1.8 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v1.9";
+const UA = { "User-Agent": "TrendRadar/1.9 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -743,7 +743,7 @@ async function trackSignals(env, sigs, now) {
     follow.push(`⚠️ <b>Не оновлюються ціни</b>: ${bad.map((k) => (k === "gt" ? "мемкоїни" : "монети")).join(", ")} — джерело не відповідає вже 3 запуски поспіль. Статистика по них тимчасово стоїть.`);
   }
   await env.KV.put("diag:fail", JSON.stringify(fail));
-  return { follow, mkt: px.mkt };
+  return { follow, mkt: px.mkt, px };
 }
 
 // ---- розрахунки ----
@@ -1007,6 +1007,137 @@ document.querySelectorAll('#t th').forEach(th=>th.onclick=()=>{const k=th.datase
 sel.onchange=draw;draw();</script></body></html>`;
 }
 
+// ---------- Віртуальний портфель (v1.9) ----------
+// Для кожного типу сигналів окремий віртуальний рахунок $1000. Бот «купує» на кожен новий сигнал
+// (ціна сигналу + проковзування), продає за правилом: тейк-профіт, стоп-лос або вихід за часом.
+// Комісії й проковзування враховані з обох боків. Угоди після «закріплення правил» рахуються окремо —
+// це чесна перевірка на нових даних.
+const PF_TYPES = ["early", "meme", "interest", "acc", "oi", "list"];
+const PF_START = 1000, PF_MAX_OPEN = 10;
+const PF_DEFAULT = {
+  early: { tp: 50, sl: 30, t: 4 }, meme: { tp: 50, sl: 30, t: 4 }, interest: { tp: 10, sl: 7, t: 48 },
+  acc: { tp: 10, sl: 7, t: 48 }, oi: { tp: 8, sl: 5, t: 24 }, list: { tp: 20, sl: 10, t: 24 },
+};
+const PF_SIZE = (t) => (t === "early" || t === "meme" ? 0.05 : 0.1); // частка рахунку на угоду
+const PF_SLIP = (src) => (src === "gt" ? 3 : 0.3); // % з кожного боку (комісія + проковзування)
+const sigId = (g) => `${g.type}:${g.ref}:${g.ts}`;
+const pfRule = (s, t) => (s.cfg?.rules || {})[t] || PF_DEFAULT[t];
+const ruleTxt = (r) => `${r.tp ? "+" + r.tp + "%" : "—"} / ${r.sl ? "−" + r.sl + "%" : "без стопу"} / ${r.t} год`;
+const pfEq = (P) => P.cash + P.open.reduce((a, o) => a + o.size * ((o.mark || o.entry) / o.entry), 0);
+function pfNew(now) { return { start: now, types: Object.fromEntries(PF_TYPES.map((t) => [t, { cash: PF_START, open: [], closed: [], hist: [[now, PF_START]], peak: PF_START, maxDD: 0 }])) }; }
+
+async function paperStep(env, s, sigs, px, now) {
+  const pf = await kvJSON(env, "pf", null) || pfNew(now);
+  for (const t of PF_TYPES) pf.types[t] ||= pfNew(now).types[t];
+  const byId = new Map(sigs.map((g) => [sigId(g), g]));
+  // 1) виходи з відкритих позицій
+  for (const t of PF_TYPES) {
+    const P = pf.types[t], keep = [];
+    for (const o of P.open) {
+      const g = byId.get(o.id);
+      const v = g ? px?.[g.src + ":" + g.ref] : null;
+      const p = v?.p > 0 ? v.p : null;
+      if (p) o.mark = p;
+      const r = o.rule, ageH = (now - o.ts) / 36e5;
+      let exit = null, reason = null;
+      if (p != null) {
+        if (r.tp && p >= o.entry * (1 + r.tp / 100)) { exit = o.entry * (1 + r.tp / 100); reason = "тейк"; }
+        else if (r.sl && p <= o.entry * (1 - r.sl / 100)) { exit = p; reason = "стоп"; }
+        else if (g?.rug) { exit = p; reason = "руг"; }
+        else if (ageH >= r.t) { exit = p; reason = "час"; }
+      } else if (!g || ageH >= r.t + 24) { exit = o.mark || o.entry; reason = "немає ціни"; }
+      if (exit == null) { keep.push(o); continue; }
+      const net = exit * (1 - PF_SLIP(o.src) / 100);
+      const pnl = o.size * (net / o.entry - 1);
+      P.cash += o.size + pnl;
+      P.closed.push({ id: o.id, sym: o.sym, size: Math.round(o.size * 100) / 100, pnl: Math.round(pnl * 100) / 100, pct: +((net / o.entry - 1) * 100).toFixed(1), reason, ts: o.ts, exitTs: now, locked: !!o.locked });
+    }
+    P.open = keep;
+    if (P.closed.length > 400) P.closed = P.closed.slice(-400);
+  }
+  // 2) входи на нові сигнали (не старші 2 год — тобто ті, що прийшли після запуску портфеля)
+  for (const g of sigs) {
+    if (!PF_TYPES.includes(g.type) || g.pf || !(g.p0 > 0) || now - g.ts > 2 * 36e5 || g.ts < pf.start) continue;
+    const P = pf.types[g.type];
+    if (P.open.length >= PF_MAX_OPEN) { g.pf = "skip"; continue; }
+    const size = Math.min(P.cash, pfEq(P) * PF_SIZE(g.type));
+    if (size < 1) { g.pf = "skip"; continue; }
+    P.cash -= size;
+    P.open.push({ id: sigId(g), sym: g.sym, src: g.src, entry: g.p0 * (1 + PF_SLIP(g.src) / 100), size, ts: g.ts, mark: g.p0, rule: pfRule(s, g.type), locked: !!(s.cfg?.rulesTs && g.ts >= s.cfg.rulesTs) });
+    g.pf = "open";
+  }
+  // 3) крива балансу (точка раз на 2 год) і максимальна просадка
+  for (const t of PF_TYPES) {
+    const P = pf.types[t], eq = pfEq(P);
+    P.peak = Math.max(P.peak || PF_START, eq);
+    P.maxDD = Math.min(P.maxDD || 0, (eq / P.peak - 1) * 100);
+    const last = P.hist[P.hist.length - 1];
+    if (!last || now - last[0] >= 2 * 36e5) P.hist.push([now, Math.round(eq * 100) / 100]);
+    if (P.hist.length > 360) P.hist = P.hist.slice(-360);
+  }
+  await env.KV.put("pf", JSON.stringify(pf));
+  return pf;
+}
+
+function pfTable(pf, s) {
+  const head = pad("Тип", 9) + pad("Баланс", 7, 1) + pad("Зміна", 7, 1) + pad("Угод", 5, 1) + pad("Плюс", 5, 1) + pad("Просад", 7, 1);
+  const L = [head, "─".repeat(head.length)];
+  let tot = 0;
+  for (const t of PF_TYPES) {
+    const P = pf.types[t], eq = pfEq(P); tot += eq;
+    const win = P.closed.length ? Math.round((P.closed.filter((c) => c.pnl > 0).length / P.closed.length) * 100) + "%" : "—";
+    L.push(pad(SHORT[t], 9) + pad("$" + Math.round(eq), 7, 1) + pad(pct((eq / PF_START - 1) * 100), 7, 1) + pad(P.closed.length, 5, 1) + pad(win, 5, 1) + pad(P.maxDD < -0.5 ? pct(P.maxDD) : "0%", 7, 1));
+  }
+  L.push("─".repeat(head.length));
+  L.push(pad("Разом", 9) + pad("$" + Math.round(tot), 7, 1) + pad(pct((tot / (PF_START * PF_TYPES.length) - 1) * 100), 7, 1));
+  return "<pre>" + esc(L.join("\n")) + "</pre>";
+}
+async function pfView(env, s) {
+  const pf = await kvJSON(env, "pf", null);
+  if (!pf) return "💼 <b>Віртуальний портфель</b>\n\nПортфель стартує з наступним запуском бота (до 30 хв): по $1000 на кожен тип сигналів. Угоди відкриваються лише на нові сигнали.";
+  const days = Math.max(0, (Date.now() - pf.start) / 864e5);
+  const P = [`💼 <b>Віртуальний портфель</b> · ${days < 1 ? Math.round(days * 24) + " год" : days.toFixed(1) + " дн."} · по $1000 на тип`, pfTable(pf, s),
+    "Зміна — від $1000 з урахуванням відкритих позицій · Плюс — частка прибуткових закритих угод · Просад — найбільше падіння від піку"];
+  P.push("📐 <b>Правила</b> (тейк / стоп / вихід за часом)\n" + PF_TYPES.map((t) => `• ${SHORT[t]}: ${ruleTxt(pfRule(s, t))}${s.cfg?.rules?.[t] ? " 📌" : ""} · відкрито ${pf.types[t].open.length}`).join("\n"));
+  if (s.cfg?.rulesTs) {
+    const L = PF_TYPES.flatMap((t) => pf.types[t].closed.filter((c) => c.locked).map((c) => ({ ...c, t })));
+    const sum = L.reduce((a, c) => a + c.pnl, 0);
+    P.push(`📌 <b>Після закріплення правил</b> (${ago(s.cfg.rulesTs)}): ${L.length} угод · результат ${sum >= 0 ? "+" : ""}$${sum.toFixed(0)} · у плюсі ${L.length ? Math.round((L.filter((c) => c.pnl > 0).length / L.length) * 100) : 0}%\nСаме ці цифри показують, чи працює правило на нових даних.`);
+  }
+  const last = PF_TYPES.flatMap((t) => pf.types[t].closed.map((c) => ({ ...c, t }))).sort((a, b) => b.exitTs - a.exitTs).slice(0, 8);
+  if (last.length) P.push("🧾 <b>Останні закриті угоди</b>\n<pre>" + esc(last.map((c) => pad(SHORT[c.t], 8) + pad(String(c.sym).slice(0, 8), 9) + pad(pct(c.pct), 6, 1) + pad((c.pnl >= 0 ? "+$" : "−$") + Math.abs(c.pnl).toFixed(0), 6, 1) + " " + c.reason).join("\n")) + "</pre>");
+  P.push("⚠️ Віртуальні угоди: вхід за ціною сигналу + проковзування (мемкоїни 3%, решта 0.3% з кожного боку). Реальний результат може бути гіршим. Не порада купувати.");
+  return P.join("\n\n").slice(0, 4090);
+}
+const pfKb = () => [
+  [{ text: "📌 Закріпити найкращі правила", callback_data: "pfl" }, { text: "📉 Графік", callback_data: "pfc" }],
+  [{ text: "🔄 Почати портфель заново", callback_data: "pfr" }],
+  [{ text: "⬅️ Меню", callback_data: "m" }, { text: "🔄 Оновити", callback_data: "s:pf" }],
+];
+function pfLock(sigs, s) {
+  const rules = {}, txt = [];
+  for (const t of PF_TYPES) {
+    const st = typeStats(sigs, t);
+    if (st.rule) { rules[t] = { tp: st.rule.L, sl: null, t: st.rule.T }; txt.push(`• ${SHORT[t]}: ${ruleTxt(rules[t])} (історично ${pct(st.rule.mean)} на угоду, ${st.rule.n} сигналів)`); }
+  }
+  return { rules, txt };
+}
+async function pfChart(env, chat) {
+  const pf = await kvJSON(env, "pf", null);
+  if (!pf) return send(env, "💼 Портфель ще не стартував.", [[{ text: "⬅️ Меню", callback_data: "m" }]]);
+  const colors = ["#59a14f", "#4e79a7", "#b07aa1", "#f28e2b", "#e15759", "#76b7b2"];
+  const allTs = [...new Set(PF_TYPES.flatMap((t) => pf.types[t].hist.map((h) => h[0])))].sort((a, b) => a - b);
+  const labels = allTs.map((ts) => new Date(ts).toISOString().slice(5, 13).replace("T", " ") + "h");
+  const ds = PF_TYPES.map((t, i) => {
+    const m = new Map(pf.types[t].hist);
+    let last = PF_START;
+    return { label: SHORT[t], fill: false, borderColor: colors[i], pointRadius: 0, data: allTs.map((ts) => (last = m.get(ts) ?? last)) };
+  });
+  const u = await chartUrl({ type: "line", data: { labels, datasets: ds }, options: { plugins: { title: { display: true, text: "Віртуальний портфель: баланс кожного типу сигналів, $ (старт $1000)" } } } });
+  if (u) await tg(env, "sendPhoto", { chat_id: chat, photo: u, caption: "📉 Крива балансу віртуального портфеля" });
+  return send(env, "Таблиця — кнопка «💼 Віртуальний портфель».", [[{ text: "💼 Портфель", callback_data: "s:pf" }, { text: "⬅️ Меню", callback_data: "m" }]]);
+}
+
 // ---------- Екрани ----------
 async function view(env, key) {
   if (key === "us" || key === "ua") {
@@ -1166,6 +1297,7 @@ const ALERTS = {
   polyAlerts: "🎲 Крипто-ставки: різка зміна ймовірності",
   devAlerts: "🛠 Нові релізи великих мереж",
   followAlerts: "🎯 Сигнал виріс ×2 / ×5",
+  pfDaily: "💼 Щоденний підсумок портфеля",
   weekly: "🗓 Щотижневий звіт (неділя)",
   hideFake: "🚫 Не надсилати мемкоїни зі штучними покупками",
 };
@@ -1193,6 +1325,7 @@ function mainKb(s) {
     [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
     [{ text: "📈 Статистика сигналів", callback_data: "s:stats" }, { text: "🧾 Останні сигнали", callback_data: "v:recent" }],
     [{ text: "🔬 Що впливає", callback_data: "v:factors" }, { text: "📉 Графіки", callback_data: "s:charts" }],
+    [{ text: "💼 Віртуальний портфель", callback_data: "s:pf" }],
     [{ text: "⭐ Основні ✏️", callback_data: "f" }, { text: "🔔 Сповіщення ⚙️", callback_data: "al" }],
   ];
 }
@@ -1231,6 +1364,20 @@ async function handleUpdate(env, u) {
       return edit(env, chat, mid, r.text, [...(r.kb || []), ...(await reportKb(env)).slice(0, 1), [{ text: "⬅️ Меню", callback_data: "m" }, { text: "🔄 Оновити", callback_data: "s:stats" }]]);
     }
     if (d === "s:charts") return sendCharts(env, chat);
+    if (d === "s:pf") return edit(env, chat, mid, await pfView(env, s), pfKb());
+    if (d === "pfc") return pfChart(env, chat);
+    if (d === "pfl") {
+      const { rules, txt } = pfLock(await kvJSON(env, "sig:list", []), s);
+      if (!txt.length) return edit(env, chat, mid, "📌 Поки нічого закріплювати: «найкраще правило» з'являється, коли в типу є 15+ сигналів з результатом через добу.\n\n" + (await pfView(env, s)), pfKb());
+      s.cfg.rules = { ...(s.cfg.rules || {}), ...rules }; s.cfg.rulesTs = Date.now();
+      await env.KV.put("settings", JSON.stringify(s));
+      return edit(env, chat, mid, "📌 <b>Закріплено правила</b> (діють для нових угод):\n" + txt.join("\n") + "\n\nТепер угоди рахуються окремо як «після закріплення» — так видно, чи правило працює на нових даних.", pfKb());
+    }
+    if (d === "pfr") return edit(env, chat, mid, "🔄 Почати віртуальний портфель заново? Усі угоди й баланси обнуляться (статистика сигналів не зміниться).", [[{ text: "✅ Так, почати заново", callback_data: "pfr2" }, { text: "✖️ Ні", callback_data: "s:pf" }]]);
+    if (d === "pfr2") {
+      await env.KV.put("pf", JSON.stringify(pfNew(Date.now())));
+      return edit(env, chat, mid, await pfView(env, s), pfKb());
+    }
     if (d.startsWith("ra:") || d.startsWith("rn:")) {
       const id = d.slice(3);
       if (d.startsWith("ra:")) {
@@ -1277,8 +1424,8 @@ async function cron(env) {
   let sigs = await kvJSON(env, "sig:list", []);
 
   // 1) Спершу — оновлення цін уже записаних сигналів (пріоритет на ліміт запитів) + ціни ринку BTC/SOL
-  let follow = [], mkt = {};
-  await safe("track", async () => { const r = await trackSignals(env, sigs, now); follow = r.follow; mkt = r.mkt || {}; });
+  let follow = [], mkt = {}, pxNow = {};
+  await safe("track", async () => { const r = await trackSignals(env, sigs, now); follow = r.follow; mkt = r.mkt || {}; pxNow = r.px || {}; });
   const hr = new Date(now).getUTCHours();
   const add = (key, text, sig) => {
     if (sent[key]) return false;
@@ -1358,6 +1505,15 @@ async function cron(env) {
   out.push(...warns);
   if (s.followAlerts && wins.length) out.push("🎯 <b>Сигнали, що відпрацювали</b>\n" + wins.slice(0, 8).join("\n"));
 
+  // Віртуальний портфель: виходи за правилами і входи на нові сигнали
+  let pf = null;
+  await safe("paper", async () => { pf = await paperStep(env, s, sigs, pxNow, now); });
+  // Щоденний підсумок портфеля ~8:00 за Нью-Йорком (13:00 UTC)
+  const dd = new Date(now);
+  if (s.pfDaily && pf && dd.getUTCHours() === 13 && dd.getUTCMinutes() < 30 && (await env.KV.get("pf:daily")) !== aiDay()) {
+    await env.KV.put("pf:daily", aiDay());
+    out.push("💼 <b>Віртуальний портфель — ранковий підсумок</b>\n" + pfTable(pf, s));
+  }
   // Зберігаємо: не більше SIG_MAX записів і не старші за SIG_KEEP_DAYS днів
   sigs = sigs.filter((g) => now - g.ts <= SIG_KEEP_DAYS * 864e5).slice(-SIG_MAX);
   await env.KV.put("sig:list", JSON.stringify(sigs));
