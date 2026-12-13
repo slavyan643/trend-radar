@@ -1,10 +1,10 @@
-// TREND RADAR v1.6 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v1.7 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.6";
-const UA = { "User-Agent": "TrendRadar/1.6 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v1.7";
+const UA = { "User-Agent": "TrendRadar/1.7 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
 // Пороги сповіщень
@@ -38,7 +38,9 @@ const DEV_REPOS = [
 // Підозрілі мемкоїни: продавців менше 10% від покупців (типово для ботів і «збірок» з власних гаманців)
 const FAKE_SELL_RATIO = 0.1, FAKE_MIN_BUYERS = 100;
 // Статистика сигналів: скільки днів стежити, скільки сигналів зберігати
-const TRACK_DAYS = 7, SIG_MAX = 500, SIG_KEEP_DAYS = 45;
+const TRACK_DAYS = 7, SIG_MAX = 900, SIG_KEEP_DAYS = 45;
+// Пороги, які можна змінити кнопкою «Застосувати» в рекомендаціях
+const CFGV = { earlyLiq: 20000 };
 const STABLE = /^(usdt|usdc|dai|fdusd|usde|tusd|pyusd|usds|busd|frax|usd1|rlusd|eurc|xaut|paxg|wbtc|weth|steth|wsteth|cbbtc|weeth|susde|bsc-usd|usdd|gusd|lusd)$/;
 
 const CAT = {
@@ -278,7 +280,7 @@ async function memes(env, fresh = false) {
 // Ранній сигнал: молода монета, обсяг за годину різко вищий за середній, покупців більше, ніж продавців
 function isEarly(m) {
   const avgH = m.ageH >= 2 ? m.v6 / Math.min(6, m.ageH) : 0;
-  return m.ageH <= EARLY_MAX_AGE_H && m.liq >= EARLY_LIQ && m.v1 >= EARLY_VOL_H1 && m.buyers >= EARLY_BUYERS &&
+  return m.ageH <= EARLY_MAX_AGE_H && m.liq >= (CFGV.earlyLiq || EARLY_LIQ) && m.v1 >= EARLY_VOL_H1 && m.buyers >= EARLY_BUYERS &&
     m.buyers > m.sellers && !(m.h24 >= MEME_GROWTH) && (avgH === 0 || m.v1 >= 3 * avgH);
 }
 async function boosts(env) {
@@ -496,14 +498,14 @@ async function interestCheck(env) {
   L.slice(0, 15).forEach(({ item: it }, i) => {
     const ch = it.data?.price_change_percentage_24h?.usd;
     const was = prev.ranks[it.id];
-    const newcomer = !prev.seen[it.id] || now - prev.seen[it.id] > 3 * 864e5;
+    const newcomer = !prev.seen[it.id] || now - prev.seen[it.id] > 7 * 864e5;
     const climbed = was != null && was - i >= 5;
     if ((newcomer || climbed) && ch != null && Math.abs(ch) < INTEREST_MAX_CHG && Object.keys(prev.ranks).length)
       out.push({ id: it.id, name: it.name, sym: it.symbol, rank: i + 1, mcap: it.market_cap_rank, ch, newcomer, price: +it.data?.price || 0, url: `https://www.coingecko.com/en/coins/${it.id}` });
   });
   const ranks = {};
-  L.slice(0, 15).forEach(({ item: it }, i) => { ranks[it.id] = i; prev.seen[it.id] = prev.seen[it.id] && now - prev.seen[it.id] < 3 * 864e5 ? prev.seen[it.id] : now; });
-  for (const k of Object.keys(prev.seen)) if (now - prev.seen[k] > 7 * 864e5) delete prev.seen[k];
+  L.slice(0, 15).forEach(({ item: it }, i) => { ranks[it.id] = i; prev.seen[it.id] = prev.seen[it.id] && now - prev.seen[it.id] < 7 * 864e5 ? prev.seen[it.id] : now; });
+  for (const k of Object.keys(prev.seen)) if (now - prev.seen[k] > 14 * 864e5) delete prev.seen[k];
   await env.KV.put("cg:prev", JSON.stringify({ ranks, seen: prev.seen }));
   return out;
 }
@@ -566,8 +568,8 @@ async function devCheck(env) {
   const found = [];
   const h = { Accept: "application/vnd.github+json", ...(env.GITHUB_TOKEN ? { Authorization: "Bearer " + env.GITHUB_TOKEN } : {}) };
   const batch = [];
-  for (let k = 0; k < 15; k++) batch.push(DEV_REPOS[(st.i + k) % DEV_REPOS.length]);
-  st.i = (st.i + 15) % DEV_REPOS.length;
+  for (let k = 0; k < 8; k++) batch.push(DEV_REPOS[(st.i + k) % DEV_REPOS.length]);
+  st.i = (st.i + 8) % DEV_REPOS.length;
   await Promise.all(batch.map(async ([coin, repo]) => {
     const j = await getJSON(`https://api.github.com/repos/${repo}/releases?per_page=1`, h, 600);
     const r = Array.isArray(j) ? j[0] : null;
@@ -582,40 +584,77 @@ async function devCheck(env) {
 }
 const fmtDev = (x) => `🛠 <b>${esc(x.coin)}</b> — реліз <a href="${x.url}">${esc(x.tag)}</a>${x.pre ? " (тестовий)" : ""} · ${ago(x.ts)}`;
 
-// ---------- Статистика сигналів ----------
-// Кожен надісланий сигнал записується з ціною в момент відправки. Потім бот стежить за ціною 7 днів:
-// ціна через добу і 7 днів, максимум і мінімум (за першу добу і за весь час).
+// ---------- Статистика сигналів (v1.7) ----------
+// Кожен сигнал записується з ціною в момент відправки, ціною BTC/SOL (ринок) і ознаками (ліквідність, вік, буст…).
+// Потім бот стежить за ціною 7 днів: точки шляху (1, 2, 4, 6, 12, 24, 48, 72, 168 год), пік, мінімум,
+// коли вперше було +20/50/100/200%, «руг». Окремо пишеться контрольна група — випадкові мемкоїни без сигналу.
 const SIG_TYPES = {
   early: "🌱 Ранні мемкоїни", meme: "🐸 Мемкоїни, що злетіли", interest: "👀 Шукають, ціна стоїть",
   acc: "🧲 Накопичення", oi: "📊 Ф'ючерси OKX", list: "🏦 Нові лістинги", poly: "🎲 Крипто-ставки",
+  ctrl: "🧪 Контроль (випадкові мемкоїни)",
 };
-const median = (a) => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const SHORT = { early: "Ранні", meme: "Злетіли", interest: "Шукають", acc: "Накопич", oi: "Ф'ючерси", list: "Лістинги", poly: "Ставки", ctrl: "Контроль" };
+const CPS = [1, 2, 4, 6, 12, 24, 48, 72, 168];
+const LEVELS = [20, 50, 100, 200];
+const EXIT_T = [1, 2, 4, 6, 12, 24];
+const MIN_N = 20; // менше — висновків не робимо
+const median = (a) => { a = a.filter((v) => v != null && isFinite(v)); if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const mean = (a) => { a = a.filter((v) => v != null && isFinite(v)); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
+const share = (a, f) => (a.length ? (a.filter(f).length / a.length) * 100 : null);
 // зміна: для Polymarket — пункти ймовірності в напрямку сигналу, для решти — відсотки
-const chgOf = (g, p) => (p == null || !g.p0 ? null : g.src === "pm" ? (p - g.p0) * (g.dir || 1) : (p / g.p0 - 1) * 100);
+const chgOf = (g, p) => (p == null || g.p0 == null ? null : g.src === "pm" ? (p - g.p0) * (g.dir || 1) : g.p0 > 0 ? (p / g.p0 - 1) * 100 : null);
 const fmtChg = (g, v) => (v == null ? "—" : g.src === "pm" ? `${v >= 0 ? "+" : ""}${v.toFixed(1)} п.п.` : pct(v));
+const mktOf = (g) => (g.src === "gt" ? "sol" : "btc");
+const COST = (g) => (g.src === "gt" ? 3 : g.src === "pm" ? 1 : 0.5); // комісії + проковзування, %
 
-async function priceFetch(env, sigs) {
+async function priceFetch(env, sigs, diag = {}) {
   const out = {};
-  const by = (src) => sigs.filter((g) => g.src === src);
-  const gt = [...new Set(by("gt").map((g) => g.ref))];
-  for (let i = 0; i < gt.length; i += 30) {
-    const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${gt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 60);
-    for (const p of j?.data || []) out["gt:" + p.attributes?.address] = +p.attributes?.base_token_price_usd || null;
+  // мемкоїни: DexScreener за адресою токена (30 за запит), точна пара — за адресою пулу; запасний — GeckoTerminal
+  const gt = sigs.filter((g) => g.src === "gt");
+  const toks = [...new Set(gt.map((g) => g.tok).filter(Boolean))];
+  for (let i = 0; i < toks.length; i += 30) {
+    const L = await getJSON(`https://api.dexscreener.com/tokens/v1/solana/${toks.slice(i, i + 30).join(",")}`, {}, 60);
+    const best = {};
+    for (const p of Array.isArray(L) ? L : []) {
+      const v = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
+      out["gt:" + p.pairAddress] = v;
+      const t = p.baseToken?.address;
+      if (t && (!best[t] || (v.liq || 0) > (best[t].liq || 0))) best[t] = v;
+    }
+    for (const g of gt) if (!out["gt:" + g.ref] && best[g.tok]) out["gt:" + g.ref] = best[g.tok];
   }
-  const cg = [...new Set(by("cg").map((g) => g.ref))];
-  for (let i = 0; i < cg.length; i += 100) {
-    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${cg.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 60);
-    for (const [id, v] of Object.entries(j || {})) out["cg:" + id] = +v.usd || null;
+  const missGt = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 60);
+  for (let i = 0; i < missGt.length; i += 30) {
+    const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${missGt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 60);
+    for (const p of j?.data || []) out["gt:" + p.attributes?.address] = { p: +p.attributes?.base_token_price_usd || null, liq: +p.attributes?.reserve_in_usd || null };
   }
-  let calls = 0;
+  diag.gt = [gt.filter((g) => out["gt:" + g.ref]?.p).length, gt.length];
+  // звичайні монети + ринок (BTC, SOL): CoinGecko одним запитом; запасний — MEXC (усі ціни одним запитом)
+  const cgs = sigs.filter((g) => g.src === "cg");
+  const ids = [...new Set(["bitcoin", "solana", ...cgs.map((g) => g.ref)])];
+  for (let i = 0; i < ids.length; i += 100) {
+    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 60);
+    for (const [id, v] of Object.entries(j || {})) if (v?.usd) out["cg:" + id] = { p: +v.usd };
+  }
+  if (!out["cg:bitcoin"] || cgs.some((g) => !out["cg:" + g.ref])) {
+    const L = await getJSON("https://api.mexc.com/api/v3/ticker/price", {}, 60);
+    const m = {};
+    for (const x of Array.isArray(L) ? L : []) if (x.symbol.endsWith("USDT")) m[x.symbol.slice(0, -4)] = +x.price;
+    if (!out["cg:bitcoin"] && m.BTC) out["cg:bitcoin"] = { p: m.BTC };
+    if (!out["cg:solana"] && m.SOL) out["cg:solana"] = { p: m.SOL };
+    for (const g of cgs) if (!out["cg:" + g.ref] && m[String(g.sym).toUpperCase()]) out["cg:" + g.ref] = { p: m[String(g.sym).toUpperCase()] };
+  }
+  diag.cg = [cgs.filter((g) => out["cg:" + g.ref]).length, cgs.length];
+  out.mkt = { btc: out["cg:bitcoin"]?.p || null, sol: out["cg:solana"]?.p || null };
+  // поштучні: ф'ючерси OKX, лістинги, Polymarket (не більше 6 кожного за запуск)
+  const cnt = { okx: 0, cb: 0, pm: 0 };
   for (const g of sigs) {
-    if (calls >= 12 || out[g.src + ":" + g.ref] !== undefined) continue;
+    if (!(g.src in cnt) || cnt[g.src] >= 6 || out[g.src + ":" + g.ref] !== undefined) continue;
+    cnt[g.src]++;
     if (g.src === "okx") {
-      calls++;
       const j = await getJSON(`https://www.okx.com/api/v5/market/ticker?instId=${g.ref}`, {}, 60);
-      out["okx:" + g.ref] = +j?.data?.[0]?.last || null;
+      out["okx:" + g.ref] = j?.data?.[0]?.last ? { p: +j.data[0].last } : null;
     } else if (g.src === "cb") {
-      calls++;
       const j = await getJSON(`https://api.exchange.coinbase.com/products/${g.ref}-USD/ticker`, {}, 60);
       let px = +j?.price || null;
       if (!px) {
@@ -623,91 +662,311 @@ async function priceFetch(env, sigs) {
         const r = k?.result && Object.values(k.result)[0];
         px = r ? +r.c?.[0] || null : null;
       }
-      out["cb:" + g.ref] = px;
+      out["cb:" + g.ref] = px ? { p: px } : null;
     } else if (g.src === "pm") {
-      calls++;
       const j = await getJSON(`https://gamma-api.polymarket.com/markets/${g.ref}`, {}, 60);
-      try { out["pm:" + g.ref] = parseFloat(JSON.parse(j.outcomePrices)[0]) * 100; } catch { out["pm:" + g.ref] = null; }
+      try { out["pm:" + g.ref] = { p: parseFloat(JSON.parse(j.outcomePrices)[0]) * 100 }; } catch { out["pm:" + g.ref] = null; }
     }
   }
   return out;
 }
-// Оновлення цін: мемкоїни щоразу (дешево, одним запитом), решта — раз на 2 год. Повертає сповіщення про ×2 / ×5.
+
+// Оновлення: мемкоїни щоразу (30 хв), решта — раз на 2 год. Повертає сповіщення ×2 / ×5.
 async function trackSignals(env, sigs, now) {
-  const active = sigs.filter((g) => !g.done && (g.src === "gt" || now - (g.lt || g.ts) >= 2 * 36e5));
-  if (!active.length) return [];
-  const px = await priceFetch(env, active);
+  const active = sigs.filter((g) => !g.done && (g.src === "gt" || now - (g.lt || 0) >= 2 * 36e5));
+  const diag = {};
+  const px = await priceFetch(env, active, diag);
   const follow = [];
   for (const g of active) {
-    const p = px[g.src + ":" + g.ref];
-    if (p == null || !(p > 0) && g.src !== "pm") continue;
-    const age = now - g.ts;
+    const v = px[g.src + ":" + g.ref];
+    const age = now - g.ts, ageH = age / 36e5;
+    // старі сигнали (до v1.7), для яких ціни першої доби не збирались, не беремо в статистику «через добу»
+    if (g.lt == null && ageH > 26 && g.p1 == null) g.legacy = true;
+    if (!v || v.p == null || (!(v.p > 0) && g.src !== "pm")) continue;
+    const p = v.p, val = g.src === "pm" ? (p - g.p0) * (g.dir || 1) : p / g.p0;
     g.last = p; g.lt = now;
-    g.max = Math.max(g.max ?? g.p0, p); g.min = Math.min(g.min ?? g.p0, p);
-    if (age <= 864e5) { g.max1 = Math.max(g.max1 ?? g.p0, p); g.min1 = Math.min(g.min1 ?? g.p0, p); }
-    if (g.p1 == null && age >= 864e5) g.p1 = p;
-    if (age >= TRACK_DAYS * 864e5) { g.p7 = p; g.done = true; }
-    if (g.src !== "pm" && g.p0 > 0) {
-      const x = p / g.p0, h = Math.max(1, Math.round(age / 36e5));
+    if (g.max == null || p > g.max) { g.max = p; g.tMax = +ageH.toFixed(1); }
+    if (g.min == null || p < g.min) g.min = p;
+    if (age <= 864e5) { if (g.max1 == null || p > g.max1) { g.max1 = p; g.tMax1 = +ageH.toFixed(1); } if (g.min1 == null || p < g.min1) g.min1 = p; }
+    g.path ||= {};
+    for (const cp of CPS) if (g.path[cp] == null && ageH >= cp && ageH <= cp * 1.5 + 1) g.path[cp] = +val.toFixed(4);
+    if (g.src !== "pm") {
+      g.hit ||= {};
+      for (const L of LEVELS) if (g.hit[L] == null && p >= g.p0 * (1 + L / 100)) g.hit[L] = +ageH.toFixed(1);
+      if (p <= g.p0 * 0.1 || (v.liq != null && v.liq < 1000)) g.rug = true;
+    }
+    const mk = px.mkt[mktOf(g)];
+    if (g.p1 == null && ageH >= 24 && ageH <= 30) { g.p1 = p; g.m1 = mk; }
+    if (ageH >= TRACK_DAYS * 24) { g.p7 = p; g.m7 = mk; g.done = true; }
+    if (g.src !== "pm" && g.p0 > 0 && g.type !== "ctrl") {
+      const x = p / g.p0, h = Math.max(1, Math.round(ageH));
       if (!g.m5 && x >= 5) { g.m5 = g.m2 = true; follow.push(`🎯 <b>${esc(g.sym)}</b> — ×${x.toFixed(1)} від сигналу «${SIG_TYPES[g.type]}» ${h} год тому`); }
       else if (!g.m2 && x >= 2) { g.m2 = true; follow.push(`🎯 <b>${esc(g.sym)}</b> — ×${x.toFixed(1)} від сигналу «${SIG_TYPES[g.type]}» ${h} год тому`); }
     }
   }
-  return follow;
+  await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length }));
+  return { follow, mkt: px.mkt };
+}
+
+// ---- розрахунки ----
+const r1 = (g) => chgOf(g, g.p1);
+const peak1 = (g) => chgOf(g, g.max1 ?? (g.p1 != null ? Math.max(g.p0, g.p1) : null));
+const exc1 = (g) => { const c = r1(g); if (c == null || g.src === "pm" || !g.mk0 || !g.m1) return null; return c - (g.m1 / g.mk0 - 1) * 100; };
+const pathAt = (g, T) => (T === 24 && g.p1 != null ? (g.src === "pm" ? (g.p1 - g.p0) * (g.dir || 1) : g.p1 / g.p0) : g.path?.[T]);
+// результат правила «фіксувати +L%, інакше вийти через T год» для одного сигналу (у % після витрат)
+function ruleRes(g, L, T) {
+  const v = pathAt(g, T);
+  if (v == null) return null;
+  const tp = g.hit?.[L];
+  return (tp != null && tp <= T ? L : (v - 1) * 100) - COST(g);
+}
+function bestRule(list) {
+  let best = null;
+  for (const L of LEVELS) for (const T of EXIT_T) {
+    const rs = list.map((g) => ruleRes(g, L, T)).filter((v) => v != null);
+    if (rs.length < 15) continue;
+    const m = mean(rs);
+    if (!best || m > best.mean) best = { L, T, mean: m, n: rs.length, win: share(rs, (v) => v > 0) };
+  }
+  return best;
 }
 function typeStats(sigs, type, filter = () => true) {
   const L = sigs.filter((g) => g.type === type && filter(g));
-  const d1 = L.filter((g) => g.p1 != null), d7 = L.filter((g) => g.p7 != null);
-  const c1 = d1.map((g) => chgOf(g, g.p1)), c7 = d7.map((g) => chgOf(g, g.p7));
-  const pk1 = (g) => g.max1 ?? Math.max(g.p0, g.p1);
-  const mx1 = d1.map((g) => chgOf(g, pk1(g))), mx7 = d7.map((g) => chgOf(g, g.max));
-  const best = [...d1].sort((a, b) => chgOf(b, pk1(b)) - chgOf(a, pk1(a)))[0];
-  const worst = [...d1].sort((a, b) => chgOf(a, a.p1) - chgOf(b, b.p1))[0];
-  return {
-    n: L.length, n1: d1.length, n7: d7.length,
-    win1: d1.length ? (c1.filter((v) => v > 0).length / d1.length) * 100 : null, med1: median(c1), mx1: median(mx1),
-    hit50: d1.length ? (mx1.filter((v) => v >= (L[0]?.src === "pm" ? 10 : 50)).length / d1.length) * 100 : null,
-    win7: d7.length ? (c7.filter((v) => v > 0).length / d7.length) * 100 : null, med7: median(c7), mx7: median(mx7),
-    best, worst, pk1, pm: L[0]?.src === "pm",
+  const d1 = L.filter((g) => !g.legacy && g.p1 != null), d7 = L.filter((g) => g.p7 != null);
+  const pm = L[0]?.src === "pm";
+  const st = {
+    type, n: L.length, n1: d1.length, n7: d7.length, pm,
+    win1: share(d1.map(r1), (v) => v > 0), med1: median(d1.map(r1)), pk1: median(d1.map(peak1)),
+    hit50: pm ? share(d1.map(peak1), (v) => v >= 10) : share(d1, (g) => g.hit?.[50] != null && g.hit[50] <= 24),
+    rug: pm ? null : share(d1, (g) => g.rug), tPeak: median(d1.map((g) => g.tMax1)),
+    exc1: median(d1.map(exc1)), win7: share(d7.map((g) => chgOf(g, g.p7)), (v) => v > 0), med7: median(d7.map((g) => chgOf(g, g.p7))),
+    hold: mean(d1.map((g) => r1(g) - COST(g))),
   };
+  st.rule = pm ? null : bestRule(d1);
+  st.best = [...d1].sort((a, b) => peak1(b) - peak1(a))[0];
+  st.worst = [...d1].sort((a, b) => r1(a) - r1(b))[0];
+  return st;
 }
-function fmtTypeStats(sigs, type, title = SIG_TYPES[type], filter) {
-  const t = typeStats(sigs, type, filter);
-  if (!t.n) return null;
-  const f = (v) => (v == null ? "—" : t.pm ? `${v >= 0 ? "+" : ""}${v.toFixed(1)} п.п.` : pct(v));
-  const lines = [`<b>${title}</b> — сигналів: ${t.n}`];
-  if (!t.n1) lines.push("    ⏳ чекаю першу добу після сигналів");
-  else {
-    lines.push(`    через добу: у плюсі ${Math.round(t.win1)}% (${t.n1}) · медіана ${f(t.med1)}`);
-    lines.push(`    пік за першу добу: медіана ${f(t.mx1)} · ${t.pm ? "+10 п.п." : "+50%"} і більше — у ${Math.round(t.hit50)}%`);
+const f1 = (st, v) => (v == null ? "—" : st.pm ? `${v >= 0 ? "+" : ""}${v.toFixed(1)}пп` : pct(v));
+function verdict(st, ctrl) {
+  if (st.n1 < MIN_N) return { icon: "⏳", word: `мало даних (${st.n1} з ${MIN_N})` };
+  if (st.pm) return st.win1 >= 60 ? { icon: "✅", word: "працює" } : st.win1 >= 50 ? { icon: "⚠️", word: "слабко" } : { icon: "❌", word: "не працює" };
+  const r = st.rule?.mean ?? st.hold;
+  let ctrlSame = null;
+  if (ctrl && ctrl.n1 >= 15 && st.rule) ctrlSame = mean(ctrl.list.map((g) => ruleRes(g, st.rule.L, st.rule.T)));
+  const beatsCtrl = ctrlSame == null || r - ctrlSame >= 5;
+  if (r >= 5 && beatsCtrl) return { icon: "✅", word: "працює", ctrlSame };
+  if (r > 0 || (st.exc1 ?? -1) > 0) return { icon: "⚠️", word: "працює лише за умов", ctrlSame };
+  return { icon: "❌", word: "не працює", ctrlSame };
+}
+function explain(st, v) {
+  if (st.n1 < MIN_N) return `Сигналів з результатом через добу: ${st.n1}. Висновок буде, коли їх набереться ${MIN_N}.`;
+  const t = [];
+  if (st.pm) {
+    t.push(`У ${Math.round(st.win1)}% випадків ймовірність і далі рухалась у бік сигналу (медіана ${f1(st, st.med1)} за добу).`);
+    t.push(st.win1 >= 60 ? "Різкі зміни на Polymarket мають інерцію: рух часто продовжується." : "Інерції немає: після різкої зміни ймовірність часто повертається.");
+    return t.join(" ");
   }
-  if (t.n7) lines.push(`    через 7 днів: у плюсі ${Math.round(t.win7)}% (${t.n7}) · медіана ${f(t.med7)} · пік ${f(t.mx7)}`);
-  if (t.best && !t.pm) lines.push(`    найкращий: ${esc(t.best.sym)} пік ${f(chgOf(t.best, t.pk1(t.best)))} · найгірший: ${esc(t.worst.sym)} ${f(chgOf(t.worst, t.worst.p1))}`);
-  return lines.join("\n");
+  t.push(`Через добу в плюсі ${Math.round(st.win1)}%, типовий результат ${pct(st.med1)}${st.exc1 != null ? ` (з поправкою на ринок ${pct(st.exc1)})` : ""}.`);
+  t.push(`Але в першу добу +50% і більше було в ${Math.round(st.hit50)}% сигналів${st.tPeak != null ? `, пік у середньому через ${st.tPeak} год` : ""}.`);
+  if (st.rug != null && st.rug >= 20) t.push(`«Руг» (−90% або зникла ліквідність): ${Math.round(st.rug)}%.`);
+  if (v.ctrlSame != null && st.rule) t.push(`Випадкові монети з тим самим правилом: ${pct(v.ctrlSame)} на угоду — ${st.rule.mean - v.ctrlSame >= 5 ? "сигнал помітно кращий" : "різниці майже немає"}.`);
+  if (st.rule) t.push(`💡 Найкраще історично: фіксувати +${st.rule.L}%, інакше виходити через ${st.rule.T} год → ${pct(st.rule.mean)} на угоду в середньому (з витратами ~${COST(st.best || {})}%), у плюсі ${Math.round(st.rule.win)}% угод.`);
+  if (st.hold != null) t.push(`Для порівняння «купити і тримати добу»: ${pct(st.hold)} на угоду.`);
+  return t.join(" ");
 }
-// Рядок «як такі сигнали відпрацьовували раніше» — додається до нових сповіщень, коли є хоча б 10 результатів
+
+// Рядок «як такі сигнали відпрацьовували раніше» — у нових сповіщеннях, коли є 10+ результатів
 function histLine(sigs, type) {
-  const t = typeStats(sigs, type);
-  if (t.n1 < 10) return "";
-  const f = (v) => (t.pm ? `${v >= 0 ? "+" : ""}${v.toFixed(1)} п.п.` : pct(v));
-  return `\n📊 Історія таких сигналів (${t.n1}): через добу в плюсі ${Math.round(t.win1)}%, медіана ${f(t.med1)}, медіана піку ${f(t.mx1)}`;
+  const st = typeStats(sigs, type);
+  if (st.n1 < 10) return "";
+  if (st.pm) return `\n📊 Раніше (${st.n1}): у ${Math.round(st.win1)}% випадків рух продовжився, медіана ${f1(st, st.med1)}`;
+  return `\n📊 Раніше (${st.n1}): пік +50% за добу у ${Math.round(st.hit50)}%, через добу в плюсі ${Math.round(st.win1)}%` +
+    (st.rule ? ` · найкраще: фіксувати +${st.rule.L}% або вихід через ${st.rule.T} год` : "");
 }
-async function statsView(env) {
+
+// ---- що впливає на результат ----
+const BUCKETS = [
+  ["Штучні покупки", (g) => (g.fake ? "з позначкою ⚠️" : "без позначки")],
+  ["Буст на DexScreener", (g) => (g.boosted ? "є буст" : "без бусту")],
+  ["Ліквідність", (g) => (g.liq == null ? null : g.liq < 50000 ? "до $50K" : g.liq < 150000 ? "$50–150K" : "понад $150K")],
+  ["Вік монети", (g) => (g.ageH == null ? null : g.ageH < 2 ? "до 2 год" : g.ageH < 6 ? "2–6 год" : "понад 6 год")],
+  ["Час сигналу (Нью-Йорк)", (g) => { if (g.hr == null) return null; const h = (g.hr + 19) % 24; return h < 6 ? "ніч 0–6" : h < 12 ? "ранок 6–12" : h < 18 ? "день 12–18" : "вечір 18–24"; }],
+];
+function factors(sigs, type) {
+  const d1 = sigs.filter((g) => g.type === type && !g.legacy && g.p1 != null);
+  const res = [];
+  for (const [name, fn] of BUCKETS) {
+    const groups = {};
+    for (const g of d1) { const k = fn(g); if (k) (groups[k] ||= []).push(g); }
+    const rows = Object.entries(groups).filter(([, a]) => a.length >= 10).map(([k, a]) => ({
+      k, n: a.length, hit50: share(a, (g) => g.hit?.[50] != null && g.hit[50] <= 24), rug: share(a, (g) => g.rug), med: median(a.map(r1)),
+    }));
+    if (rows.length < 2) continue;
+    const hi = Math.max(...rows.map((r) => r.hit50)), lo = Math.min(...rows.map((r) => r.hit50));
+    if (hi - lo >= 15) res.push({ name, rows, spread: hi - lo });
+  }
+  return res;
+}
+
+// ---- рекомендації з кнопкою «Застосувати» ----
+function makeRecs(sigs, s) {
+  const recs = [];
+  const done = new Set(s.recsDone || []);
+  const f = factors(sigs, "early");
+  const liq = f.find((x) => x.name === "Ліквідність");
+  if (liq && (s.cfg.earlyLiq || EARLY_LIQ) < 50000) {
+    const low = liq.rows.find((r) => r.k === "до $50K"), hi = liq.rows.filter((r) => r.k !== "до $50K");
+    const hiHit = mean(hi.map((r) => r.hit50));
+    if (low && hiHit != null && hiHit - low.hit50 >= 15)
+      recs.push({ id: "earlyLiq50", text: `Ранні мемкоїни з ліквідністю до $50K дають +50% лише в ${Math.round(low.hit50)}% (з ${low.n}), а більші — у ${Math.round(hiHit)}%. Підняти мінімальну ліквідність ранніх сигналів до $50K?` });
+  }
+  const fk = f.find((x) => x.name === "Штучні покупки");
+  if (fk && !s.hideFake) {
+    const a = fk.rows.find((r) => r.k === "з позначкою ⚠️"), b = fk.rows.find((r) => r.k === "без позначки");
+    if (a && b && (b.hit50 - a.hit50 >= 15 || a.rug - b.rug >= 15))
+      recs.push({ id: "hideFake", text: `Монети зі «штучними покупками»: +50% у ${Math.round(a.hit50)}% і «руг» у ${Math.round(a.rug)}% (без позначки: ${Math.round(b.hit50)}% і ${Math.round(b.rug)}%). Не надсилати такі монети?` });
+  }
+  const ctrl = ctrlStats(sigs);
+  for (const [type, key] of [["early", "earlyAlerts"], ["meme", "memeAlerts"], ["interest", "interestAlerts"], ["acc", "accAlerts"], ["oi", "oiAlerts"]]) {
+    const st = typeStats(sigs, type);
+    if (st.n1 >= 30 && s[key] && verdict(st, ctrl).icon === "❌") recs.push({ id: "off:" + key, text: `«${SIG_TYPES[type]}» за ${st.n1} сигналами не працює (${explain(st, verdict(st, ctrl)).split(". ")[0]}). Вимкнути ці сповіщення?` });
+  }
+  return recs.filter((r) => !done.has(r.id));
+}
+function ctrlStats(sigs) {
+  const st = typeStats(sigs, "ctrl");
+  st.list = sigs.filter((g) => g.type === "ctrl" && !g.legacy && g.p1 != null);
+  return st;
+}
+
+// ---- таблиці (моноширинні) ----
+const pad = (s, n, right) => { s = String(s); return right ? s.padStart(n) : s.padEnd(n); };
+function summaryTable(sigs) {
+  const head = pad("Тип", 9) + pad("N", 4, 1) + pad("+1д", 6, 1) + pad("Мед", 7, 1) + pad("Пік", 7, 1);
+  const lines = [head, "─".repeat(head.length)];
+  for (const t of Object.keys(SIG_TYPES)) {
+    const st = typeStats(sigs, t);
+    if (!st.n) continue;
+    lines.push(pad(SHORT[t], 9) + pad(st.n1, 4, 1) + pad(st.win1 == null ? "—" : Math.round(st.win1) + "%", 6, 1) + pad(f1(st, st.med1), 7, 1) + pad(f1(st, st.pk1), 7, 1));
+  }
+  return "<pre>" + esc(lines.join("\n")) + "</pre>\nN — сигнали з результатом через добу · +1д — частка в плюсі · Мед — типовий результат · Пік — типовий максимум за добу";
+}
+function factorTable(f) {
+  const lines = [pad("", 14) + pad("N", 4, 1) + pad("+50%", 6, 1) + pad("Руг", 5, 1) + pad("Мед", 7, 1)];
+  for (const r of f.rows) lines.push(pad(r.k.slice(0, 14), 14) + pad(r.n, 4, 1) + pad(Math.round(r.hit50) + "%", 6, 1) + pad(Math.round(r.rug) + "%", 5, 1) + pad(pct(r.med), 7, 1));
+  return `<b>${f.name}</b>\n<pre>${esc(lines.join("\n"))}</pre>`;
+}
+
+// ---- екрани ----
+async function statsView(env, s) {
   const sigs = await kvJSON(env, "sig:list", []);
-  if (!sigs.length) return "📈 <b>Статистика сигналів</b>\n\nЩе немає записаних сигналів. Вони записуються з моменту оновлення до v1.6; перші підсумки «через добу» — через 1–2 дні.";
-  const P = [`📈 <b>Статистика сигналів</b> · записано ${sigs.length} за ${Math.max(1, Math.round((Date.now() - Math.min(...sigs.map((g) => g.ts))) / 864e5))} дн.`];
-  for (const t of Object.keys(SIG_TYPES)) { const x = fmtTypeStats(sigs, t); if (x) P.push(x); }
-  const fk = typeStats(sigs, "early", (g) => g.fake), ok = typeStats(sigs, "early", (g) => !g.fake);
-  if (fk.n1 >= 3 && ok.n1 >= 3) P.push(`⚖️ <b>Ранні мемкоїни: штучні покупки чи ні</b>\n    з позначкою ⚠️: у плюсі через добу ${Math.round(fk.win1)}% (${fk.n1}) · медіана ${pct(fk.med1)}\n    без позначки: у плюсі ${Math.round(ok.win1)}% (${ok.n1}) · медіана ${pct(ok.med1)}`);
-  P.push("💡 «Медіана» — типовий результат (половина сигналів краща, половина гірша). «Пік» — скільки максимум можна було взяти, якщо продати вчасно. Ціна перевіряється кожні 30 хв – 2 год, тож піки приблизні.");
+  const diag = await kvJSON(env, "track:diag", null);
+  const real = sigs.filter((g) => g.type !== "ctrl");
+  if (!real.length) return { text: "📈 <b>Статистика сигналів</b>\n\nЩе немає записаних сигналів." };
+  const days = Math.max(1, Math.round((Date.now() - Math.min(...real.map((g) => g.ts))) / 864e5));
+  const ctrl = ctrlStats(sigs);
+  const P = [`📈 <b>Статистика сигналів</b> · ${real.length} сигналів за ${days} дн.`, summaryTable(sigs)];
+  for (const t of Object.keys(SIG_TYPES)) {
+    if (t === "ctrl") continue;
+    const st = typeStats(sigs, t);
+    if (!st.n) continue;
+    const v = verdict(st, t === "early" || t === "meme" ? ctrl : null);
+    P.push(`${v.icon} <b>${SIG_TYPES[t]}</b> — ${v.word}\n${explain(st, v)}`);
+  }
+  if (diag) P.push(`🔧 Ціни оновлено ${ago(diag.ts)} · мемкоїни ${diag.gt ? `${diag.gt[0]}/${diag.gt[1]} ${diag.gt[0] >= diag.gt[1] * 0.8 ? "✅" : "⚠️"}` : "—"} · монети ${diag.cg ? `${diag.cg[0]}/${diag.cg[1]} ${diag.cg[0] >= diag.cg[1] * 0.8 ? "✅" : "⚠️"}` : "—"}`);
+  P.push("⚠️ Розрахунки на минулих даних, ціна перевіряється раз на 30 хв – 2 год, витрати враховані приблизно. Це не порада купувати.");
+  const recs = s ? makeRecs(sigs, s) : [];
+  const kb = [];
+  if (recs.length) {
+    P.push("🛠 <b>Рекомендації</b>\n" + recs.map((r, i) => `${i + 1}. ${esc(r.text)}`).join("\n"));
+    recs.slice(0, 3).forEach((r, i) => kb.push([{ text: `✅ Застосувати ${i + 1}`, callback_data: "ra:" + r.id }, { text: `✖️ Ні ${i + 1}`, callback_data: "rn:" + r.id }]));
+  }
+  return { text: P.join("\n\n").slice(0, 4090), kb };
+}
+function factorsView(sigs) {
+  const P = ["🔬 <b>Що впливає на результат</b>\nПоказую лише різниці від 15 пунктів, де в кожній групі 10+ сигналів. «+50%» — частка сигналів, де в першу добу був момент +50%."];
+  for (const t of ["early", "meme"]) {
+    const f = factors(sigs, t);
+    if (f.length) P.push(`${SIG_TYPES[t]}\n` + f.map(factorTable).join("\n"));
+  }
+  if (P.length === 1) P.push("Поки замало даних для порівняння груп. Потрібно хоча б по 10 сигналів у кожній групі з результатом через добу.");
   return P.join("\n\n").slice(0, 4090);
 }
 async function recentView(env) {
-  const sigs = (await kvJSON(env, "sig:list", [])).slice(-15).reverse();
+  const sigs = (await kvJSON(env, "sig:list", [])).filter((g) => g.type !== "ctrl").slice(-15).reverse();
   if (!sigs.length) return "🧾 <b>Останні сигнали</b>\n\nЩе немає записаних сигналів.";
-  return "🧾 <b>Останні сигнали</b> · що з ними зараз\n\n" + sigs.map((g) =>
-    `${SIG_TYPES[g.type].split(" ")[0]} <b>${esc(g.sym)}</b> · ${ago(g.ts)}${g.fake ? " ⚠️" : ""}\n    зараз ${fmtChg(g, chgOf(g, g.last))} · пік ${fmtChg(g, chgOf(g, g.max))} · мінімум ${fmtChg(g, chgOf(g, g.min))}${g.url ? ` · <a href="${esc(g.url)}">→</a>` : ""}`
-  ).join("\n");
+  const lines = sigs.map((g) => pad(SHORT[g.type], 8) + pad(String(g.sym).slice(0, 8), 9) + pad(fmtChg(g, chgOf(g, g.last)).replace(" п.п.", "пп"), 7, 1) + pad(fmtChg(g, chgOf(g, g.max)).replace(" п.п.", "пп"), 7, 1));
+  return "🧾 <b>Останні сигнали</b> · що з ними зараз\n<pre>" + esc(pad("Тип", 8) + pad("Монета", 9) + pad("Зараз", 7, 1) + pad("Пік", 7, 1) + "\n" + lines.join("\n")) + "</pre>\n" +
+    sigs.slice(0, 8).map((g) => `• ${g.url ? `<a href="${esc(g.url)}">${esc(String(g.sym).slice(0, 30))}</a>` : esc(String(g.sym).slice(0, 30))} — ${ago(g.ts)}${g.fake ? " ⚠️" : ""}${g.rug ? " 💀 руг" : ""}`).join("\n");
+}
+
+// ---- графіки (QuickChart, картинка) ----
+async function chartUrl(cfg) {
+  try {
+    const r = await fetch("https://quickchart.io/chart/create", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: "4", chart: cfg, width: 800, height: 450, backgroundColor: "white", format: "png" }) });
+    return (await r.json()).url || null;
+  } catch { return null; }
+}
+async function sendCharts(env, chat) {
+  const sigs = await kvJSON(env, "sig:list", []);
+  const types = Object.keys(SIG_TYPES).filter((t) => t !== "poly" && typeStats(sigs, t).n1 > 0);
+  if (!types.length) return send(env, "📉 Для графіків ще замало даних: потрібні сигнали з результатом через добу.", [[{ text: "⬅️ Меню", callback_data: "m" }]]);
+  const sts = types.map((t) => typeStats(sigs, t));
+  const u1 = await chartUrl({ type: "bar", data: { labels: types.map((t) => SHORT[t]), datasets: [
+    { label: "% у плюсі через добу", data: sts.map((s) => Math.round(s.win1 || 0)), backgroundColor: "#4e79a7" },
+    { label: "% з піком +50% за добу", data: sts.map((s) => Math.round(s.hit50 || 0)), backgroundColor: "#f28e2b" },
+    { label: "% «ругів»", data: sts.map((s) => Math.round(s.rug || 0)), backgroundColor: "#e15759" } ] },
+    options: { plugins: { title: { display: true, text: "Як відпрацьовують сигнали (контроль — випадкові мемкоїни)" } } } });
+  const pts = CPS.filter((h) => h <= 72);
+  const ds = ["early", "meme", "interest", "ctrl"].filter((t) => types.includes(t)).map((t, i) => ({
+    label: SHORT[t], fill: false, borderColor: ["#59a14f", "#4e79a7", "#b07aa1", "#9c9c9c"][i],
+    data: pts.map((h) => { const v = median(sigs.filter((g) => g.type === t && g.path?.[h] != null).map((g) => (g.path[h] - 1) * 100)); return v == null ? null : Math.round(v); }),
+  }));
+  const u2 = await chartUrl({ type: "line", data: { labels: pts.map((h) => h + " год"), datasets: ds },
+    options: { plugins: { title: { display: true, text: "Типова зміна ціни після сигналу, %" } }, spanGaps: true } });
+  for (const [u, cap] of [[u1, "📊 Результати за типами сигналів"], [u2, "📈 Шлях ціни після сигналу: коли пік і коли спад"]])
+    if (u) await tg(env, "sendPhoto", { chat_id: chat, photo: u, caption: cap });
+  return send(env, "Повна таблиця з усіма сигналами — кнопка нижче.", await reportKb(env));
+}
+
+// ---- повний звіт (сторінка) ----
+async function reportKey(env) { return (await secretOf(env.TG_TOKEN + ":report")).slice(0, 24); }
+async function reportKb(env) {
+  const k = await reportKey(env);
+  return [[{ text: "📊 Відкрити повний звіт", web_app: { url: `https://trend-radar-bot.slavyan643.workers.dev/report?k=${k}` } }], [{ text: "⬅️ Меню", callback_data: "m" }]];
+}
+async function reportPage(env) {
+  const sigs = await kvJSON(env, "sig:list", []);
+  const ctrl = ctrlStats(sigs);
+  const types = Object.keys(SIG_TYPES).map((t) => { const st = typeStats(sigs, t); const v = t === "ctrl" ? { icon: "", word: "контроль" } : verdict(st, t === "early" || t === "meme" ? ctrl : null); return { t, name: SIG_TYPES[t], st, v, ex: t === "ctrl" ? "Випадкові мемкоїни того ж віку без сигналу — для порівняння." : explain(st, v) }; }).filter((x) => x.st.n);
+  const rows = sigs.map((g) => ({ type: SHORT[g.type], sym: g.sym, ts: g.ts, now: chgOf(g, g.last), d1: g.legacy ? null : r1(g), pk: chgOf(g, g.max), mn: chgOf(g, g.min), d7: chgOf(g, g.p7), liq: g.liq || null, fake: !!g.fake, rug: !!g.rug, pm: g.src === "pm", url: g.url || "" }));
+  const data = JSON.stringify({ types: types.map((x) => ({ name: x.name, icon: x.v.icon, word: x.v.word, ex: x.ex, n: x.st.n, n1: x.st.n1, win1: x.st.win1, med1: x.st.med1, pk1: x.st.pk1, hit50: x.st.hit50, rug: x.st.rug, rule: x.st.rule, pm: x.st.pm })), rows }).replace(/</g, "\\u003c");
+  return `<!DOCTYPE html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${VERSION} — звіт</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>body{font:14px system-ui,sans-serif;margin:0;padding:12px;background:#0f1115;color:#e8e8e8}h1{font-size:18px}h2{font-size:15px;margin:18px 0 6px}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{padding:5px 6px;border-bottom:1px solid #2a2e36;text-align:right;white-space:nowrap}th{cursor:pointer;background:#1a1d24;position:sticky;top:0}
+td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}.wrap{overflow-x:auto}.card{background:#171a21;border-radius:10px;padding:10px;margin:8px 0}
+.pos{color:#5fd38d}.neg{color:#ff7a7a}select{background:#1a1d24;color:#eee;border:1px solid #333;padding:4px;border-radius:6px}a{color:#7ab8ff}small{color:#999}</style></head><body>
+<h1>📈 Радар хайпу — статистика сигналів</h1><small>${VERSION} · оновлено ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC · не порада купувати</small>
+<h2>Висновки</h2><div id="v"></div>
+<h2>Зведена таблиця</h2><div class="wrap"><table id="sum"></table></div>
+<h2>Графік</h2><canvas id="ch" height="220"></canvas>
+<h2>Усі сигнали</h2><select id="f"><option value="">усі типи</option></select>
+<div class="wrap"><table id="t"></table></div>
+<script>const D=${data};
+const p=v=>v==null?'—':(v>=0?'+':'')+Math.round(v)+'%';const c=v=>v==null?'':v>0?'pos':'neg';
+document.getElementById('v').innerHTML=D.types.map(x=>'<div class="card"><b>'+x.icon+' '+x.name+'</b> — '+x.word+'<br><small>'+x.ex+'</small></div>').join('');
+document.getElementById('sum').innerHTML='<tr><th>Тип</th><th>Сигн.</th><th>З рез.</th><th>+1д</th><th>Медіана</th><th>Пік 1д</th><th>+50%</th><th>Руг</th><th>Правило</th></tr>'+D.types.map(x=>'<tr><td>'+x.icon+' '+x.name+'</td><td>'+x.n+'</td><td>'+x.n1+'</td><td>'+(x.win1==null?'—':Math.round(x.win1)+'%')+'</td><td class="'+c(x.med1)+'">'+(x.pm&&x.med1!=null?x.med1.toFixed(1)+'пп':p(x.med1))+'</td><td>'+(x.pm&&x.pk1!=null?x.pk1.toFixed(1)+'пп':p(x.pk1))+'</td><td>'+(x.hit50==null?'—':Math.round(x.hit50)+'%')+'</td><td>'+(x.rug==null?'—':Math.round(x.rug)+'%')+'</td><td>'+(x.rule?'+'+x.rule.L+'% / '+x.rule.T+'г → '+p(x.rule.mean):'—')+'</td></tr>').join('');
+new Chart(document.getElementById('ch'),{type:'bar',data:{labels:D.types.filter(x=>!x.pm).map(x=>x.name.split(' ').slice(1).join(' ')),datasets:[{label:'% у плюсі через добу',data:D.types.filter(x=>!x.pm).map(x=>Math.round(x.win1||0)),backgroundColor:'#4e79a7'},{label:'% з піком +50%',data:D.types.filter(x=>!x.pm).map(x=>Math.round(x.hit50||0)),backgroundColor:'#f28e2b'},{label:'% ругів',data:D.types.filter(x=>!x.pm).map(x=>Math.round(x.rug||0)),backgroundColor:'#e15759'}]},options:{plugins:{legend:{labels:{color:'#ddd'}}},scales:{x:{ticks:{color:'#bbb'}},y:{ticks:{color:'#bbb'}}}}});
+const sel=document.getElementById('f');[...new Set(D.rows.map(r=>r.type))].forEach(t=>sel.innerHTML+='<option>'+t+'</option>');
+let key='ts',dir=-1;const cols=[['type','Тип'],['sym','Монета'],['ts','Коли'],['now','Зараз'],['d1','Через 1д'],['pk','Пік'],['mn','Мінімум'],['d7','Через 7д'],['liq','Ліквідн.']];
+function draw(){const f=sel.value;const R=D.rows.filter(r=>!f||r.type===f).sort((a,b)=>((a[key]??-1e9)>(b[key]??-1e9)?1:-1)*dir);
+const fm=(r,k)=>k==='ts'?new Date(r.ts).toISOString().slice(5,16).replace('T',' '):k==='sym'?'<a href="'+r.url+'" target="_blank">'+String(r.sym).slice(0,24)+'</a>'+(r.fake?' ⚠️':'')+(r.rug?' 💀':''):k==='liq'?(r.liq?'$'+Math.round(r.liq/1000)+'K':'—'):k==='type'?r.type:(r.pm&&r[k]!=null?r[k].toFixed(1)+'пп':p(r[k]));
+document.getElementById('t').innerHTML='<tr>'+cols.map(([k,n])=>'<th data-k="'+k+'">'+n+(key===k?(dir>0?' ▲':' ▼'):'')+'</th>').join('')+'</tr>'+R.map(r=>'<tr>'+cols.map(([k])=>'<td class="'+(['now','d1','pk','mn','d7'].includes(k)?c(r[k]):'')+'">'+fm(r,k)+'</td>').join('')+'</tr>').join('');
+document.querySelectorAll('#t th').forEach(th=>th.onclick=()=>{const k=th.dataset.k;dir=key===k?-dir:-1;key=k;draw();});}
+sel.onchange=draw;draw();</script></body></html>`;
 }
 
 // ---------- Екрани ----------
@@ -826,8 +1085,8 @@ async function view(env, key) {
     return `🎵 <b>Deezer — світовий топ</b>\n\n${dz.join("\n")}\n\n🍎 <b>Apple Music США</b>\n\n${ap.join("\n")}`;
   }
   if (key === "overview") return overview(env);
-  if (key === "stats") return statsView(env);
   if (key === "recent") return recentView(env);
+  if (key === "factors") return factorsView(await kvJSON(env, "sig:list", []));
   return "Не зрозумів команду.";
 }
 async function overview(env) {
@@ -877,6 +1136,9 @@ async function settings(env) {
   const s = await kvJSON(env, "settings", {});
   const out = { fav: (s.fav || [...DEFAULT_FAV]).filter((c) => CAT[c]) };
   for (const k of Object.keys(ALERTS)) out[k] = OFF_BY_DEFAULT.has(k) ? s[k] === true : s[k] !== false;
+  out.cfg = s.cfg || {};
+  out.recsDone = s.recsDone || [];
+  CFGV.earlyLiq = out.cfg.earlyLiq || EARLY_LIQ;
   return out;
 }
 const rows = (btns, n) => { const r = []; for (let i = 0; i < btns.length; i += n) r.push(btns.slice(i, i + n)); return r; };
@@ -891,7 +1153,8 @@ function mainKb(s) {
     [{ text: "📈 Акції", callback_data: "v:stocks" }, { text: "🎲 Polymarket", callback_data: "v:poly" }],
     [{ text: "🦋 Bluesky", callback_data: "v:bsky" }, { text: "🧑‍💻 Hacker News", callback_data: "v:hn" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
     [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
-    [{ text: "📈 Статистика сигналів", callback_data: "v:stats" }, { text: "🧾 Останні сигнали", callback_data: "v:recent" }],
+    [{ text: "📈 Статистика сигналів", callback_data: "s:stats" }, { text: "🧾 Останні сигнали", callback_data: "v:recent" }],
+    [{ text: "🔬 Що впливає", callback_data: "v:factors" }, { text: "📉 Графіки", callback_data: "s:charts" }],
     [{ text: "⭐ Основні ✏️", callback_data: "f" }, { text: "🔔 Сповіщення ⚙️", callback_data: "al" }],
   ];
 }
@@ -925,6 +1188,24 @@ async function handleUpdate(env, u) {
       return edit(env, chat, mid, "⭐ <b>Основні категорії</b> (до 5)\nПо них приходять сповіщення, коли щось різко набирає інтерес:", favKb(s));
     }
     if (d === "al") return edit(env, chat, mid, ALERT_TEXT, alertKb(s));
+    if (d === "s:stats") {
+      const r = await statsView(env, s);
+      return edit(env, chat, mid, r.text, [...(r.kb || []), ...(await reportKb(env)).slice(0, 1), [{ text: "⬅️ Меню", callback_data: "m" }, { text: "🔄 Оновити", callback_data: "s:stats" }]]);
+    }
+    if (d === "s:charts") return sendCharts(env, chat);
+    if (d.startsWith("ra:") || d.startsWith("rn:")) {
+      const id = d.slice(3);
+      if (d.startsWith("ra:")) {
+        if (id === "earlyLiq50") s.cfg.earlyLiq = 50000;
+        else if (id === "hideFake") s.hideFake = true;
+        else if (id.startsWith("off:") && ALERTS[id.slice(4)]) s[id.slice(4)] = false;
+        await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: "✅ Застосовано", show_alert: false });
+      }
+      s.recsDone = [...new Set([...(s.recsDone || []), id])];
+      await env.KV.put("settings", JSON.stringify(s));
+      const r = await statsView(env, s);
+      return edit(env, chat, mid, r.text, [...(r.kb || []), [{ text: "⬅️ Меню", callback_data: "m" }]]);
+    }
     if (d.startsWith("x:") && ALERTS[d.slice(2)]) {
       s[d.slice(2)] = !s[d.slice(2)];
       await env.KV.put("settings", JSON.stringify(s));
@@ -952,17 +1233,22 @@ async function cron(env) {
   const s = await settings(env);
   const sent = await kvJSON(env, "sent", {});
   const now = Date.now();
-  for (const k of Object.keys(sent)) if (now - sent[k] > 3 * 864e5) delete sent[k];
+  for (const k of Object.keys(sent)) if (now - sent[k] > 7 * 864e5) delete sent[k];
   const out = [];
+  const safe = async (name, fn) => { try { await fn(); } catch (e) { console.log("cron", name, String(e)); } };
   let sigs = await kvJSON(env, "sig:list", []);
+
+  // 1) Спершу — оновлення цін уже записаних сигналів (пріоритет на ліміт запитів) + ціни ринку BTC/SOL
+  let follow = [], mkt = {};
+  await safe("track", async () => { const r = await trackSignals(env, sigs, now); follow = r.follow; mkt = r.mkt || {}; });
+  const hr = new Date(now).getUTCHours();
   const add = (key, text, sig) => {
     if (sent[key]) return false;
     out.push(text + (sig ? histLine(sigs, sig.type) : ""));
     sent[key] = now;
-    if (sig && (sig.p0 > 0 || sig.src === "pm")) sigs.push({ ...sig, ts: now });
+    if (sig && (sig.p0 > 0 || sig.src === "pm")) sigs.push({ ...sig, ts: now, hr, mk0: mkt[mktOf(sig)] || null });
     return true;
   };
-  const safe = async (name, fn) => { try { await fn(); } catch (e) { console.log("cron", name, String(e)); } };
 
   await safe("trends", async () => {
     const tr = await gTrends(env, "US", true);
@@ -970,12 +1256,13 @@ async function cron(env) {
     let n = 0;
     for (const x of tr) if (n < 5 && !isSport(x) && s.fav.includes(x.cat) && x.traffic >= TREND_MIN && add("t:" + x.q, fmtTrend(x))) n++;
   });
+  const slot = Math.floor(now / 18e5) % 4;
   await safe("memes", async () => {
-    if (!s.memeAlerts && !s.earlyAlerts) return;
     const all = await memes(env, true);
     const bset = new Set((await boosts(env)).map((b) => b.token));
+    const ms = (type, m) => ({ type, src: "gt", ref: m.addr, tok: m.token, sym: m.sym, p0: m.price, fake: !!m.fake, thin: !!m.thin, boosted: bset.has(m.token),
+      liq: Math.round(m.liq), ageH: +m.ageH.toFixed(1), buyers: m.buyers, sellers: m.sellers, url: m.url });
     let n = 0, e = 0;
-    const ms = (type, m) => ({ type, src: "gt", ref: m.addr, sym: m.sym, p0: m.price, fake: !!m.fake, boosted: bset.has(m.token), url: m.url });
     for (const m of all) {
       if (s.hideFake && m.fake) continue;
       if (s.memeAlerts && n < 3 && m.ageH <= MEME_MAX_AGE_H && m.h24 >= MEME_GROWTH && m.vol >= MEME_VOL && m.liq >= MEME_LIQ &&
@@ -983,10 +1270,19 @@ async function cron(env) {
       if (s.earlyAlerts && e < 3 && isEarly(m) &&
         add("e:" + m.addr, "🌱 <b>Ранній мемкоїн</b> — обсяг і покупці різко ростуть\n" + fmtMeme(m, null, bset.has(m.token)) + "\n⚠️ Дуже ранній і ризикований сигнал. Не порада купувати.", ms("early", m))) e++;
     }
+    // Контрольна група: раз на годину тихо записуємо 1 випадковий мемкоїн того ж віку, на який сигналу НЕ було
+    if (slot % 2 === 0) {
+      const pool = all.filter((m) => m.ageH <= EARLY_MAX_AGE_H && m.liq >= 20000 && m.price > 0 && !isEarly(m) && !(m.h24 >= MEME_GROWTH) && !sent["c:" + m.addr] && !sent["e:" + m.addr]);
+      if (pool.length) {
+        const m = pool[Math.floor(Math.random() * pool.length)];
+        sent["c:" + m.addr] = now;
+        sigs.push({ ...ms("ctrl", m), ts: now, hr, mk0: mkt.sol || null });
+      }
+    }
   });
   await safe("interest", async () => {
     const L = await interestCheck(env);
-    if (s.interestAlerts) for (const c of L.slice(0, 3)) add("i:" + c.id, fmtInterest(c), { type: "interest", src: "cg", ref: c.id, sym: c.sym.toUpperCase(), p0: c.price, url: c.url });
+    if (s.interestAlerts) for (const c of L.slice(0, 2)) add("i:" + c.id, fmtInterest(c), { type: "interest", src: "cg", ref: c.id, sym: c.sym.toUpperCase(), p0: c.price, url: c.url });
   });
   await safe("poly", async () => {
     if (!s.polyAlerts) return;
@@ -996,11 +1292,10 @@ async function cron(env) {
     hits.forEach((m, i) => add("p:" + m.id, "🎲 <b>Крипто-ставки: різко змінилась ймовірність</b>\n" + fmtPoly({ ...m, q: qs[i] }),
       m.yes != null ? { type: "poly", src: "pm", ref: m.id, sym: String(qs[i]).slice(0, 40), p0: m.yes, dir: m.chg >= 0 ? 1 : -1, url: m.url } : null));
   });
-  const slot = Math.floor(now / 18e5) % 4;
   if (slot === 0) await safe("listings", async () => {
     const L = await listingsCheck(env);
     if (s.listAlerts) for (const f of L.slice(0, 5)) {
-      const px = (await priceFetch(env, [{ src: "cb", ref: f.sym }]))["cb:" + f.sym];
+      const px = (await priceFetch(env, [{ src: "cb", ref: f.sym }]))["cb:" + f.sym]?.p;
       add("l:" + f.ex + f.sym, `🏦 <b>Новий лістинг на ${f.ex}</b>: <b>${esc(f.sym)}</b>${px ? ` · ціна $${px}` : ""}\nЛістинг на великій біржі часто дає різкий ріст інтересу й обсягу. <a href="${f.url}">торгівля →</a>`,
         px ? { type: "list", src: "cb", ref: f.sym, sym: f.sym, p0: px, url: f.url } : null);
     }
@@ -1021,29 +1316,29 @@ async function cron(env) {
       add("o:" + x.id, `📊 <b>Ф'ючерси OKX: набирають позиції</b>\n${fmtOi(x)} (за ~${Math.round(x.hours)} год)\nВідкритий інтерес різко росте, а ціна стоїть: часто перед сильним рухом. Напрямок невідомий.`,
         { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://www.okx.com/trade-swap/${x.id.toLowerCase()}` });
   });
-
-  // Стеження за ціною після сигналів + сповіщення ×2 / ×5
-  let follow = [];
-  await safe("track", async () => { follow = await trackSignals(env, sigs, now); });
   if (s.followAlerts && follow.length) out.push("🎯 <b>Сигнали, що відпрацювали</b>\n" + follow.slice(0, 8).join("\n"));
-  // Щотижневий звіт: неділя, ~10:00 за Нью-Йорком (15:00 UTC)
-  const d = new Date(now), wk = d.toISOString().slice(0, 10);
-  if (s.weekly && d.getUTCDay() === 0 && d.getUTCHours() === 15) await safe("weekly", async () => {
-    if ((await env.KV.get("weekly:last")) === wk) return;
-    await env.KV.put("weekly:last", wk);
-    const week = sigs.filter((g) => now - g.ts <= 7 * 864e5 && g.src !== "pm" && g.max);
-    const top = week.sort((a, b) => chgOf(b, b.max) - chgOf(a, a.max)).slice(0, 5);
-    await send(env, (await statsView(env)) .replace("📈 <b>Статистика сигналів</b>", "🗓 <b>Тижневий звіт</b>") +
-      (top.length ? "\n\n🏆 <b>Найкращі сигнали тижня (пік)</b>\n" + top.map((g) => `• ${esc(g.sym)} ${SIG_TYPES[g.type].split(" ")[0]} пік ${fmtChg(g, chgOf(g, g.max))} · зараз ${fmtChg(g, chgOf(g, g.last))}`).join("\n") : ""),
-      [[{ text: "📋 Меню", callback_data: "m" }]]);
-  });
+
   // Зберігаємо: не більше SIG_MAX записів і не старші за SIG_KEEP_DAYS днів
   sigs = sigs.filter((g) => now - g.ts <= SIG_KEEP_DAYS * 864e5).slice(-SIG_MAX);
   await env.KV.put("sig:list", JSON.stringify(sigs));
   if (out.length) {
     await send(env, pack("🔔 <b>Радар хайпу</b> · нові сигнали", out), [[{ text: "📋 Меню", callback_data: "m" }]]);
     await env.KV.put("sent", JSON.stringify(sent));
-  }
+  } else if (Object.keys(sent).some((k) => k.startsWith("c:") && sent[k] === now)) await env.KV.put("sent", JSON.stringify(sent));
+
+  // Щотижневий звіт: неділя, ~10:00 за Нью-Йорком (15:00 UTC) — висновки, таблиця, графіки, кнопка на повний звіт
+  const d = new Date(now), wk = d.toISOString().slice(0, 10);
+  if (s.weekly && d.getUTCDay() === 0 && d.getUTCHours() === 15) await safe("weekly", async () => {
+    if ((await env.KV.get("weekly:last")) === wk) return;
+    await env.KV.put("weekly:last", wk);
+    const r = await statsView(env, s);
+    const week = sigs.filter((g) => g.type !== "ctrl" && now - g.ts <= 7 * 864e5 && g.src !== "pm" && g.max);
+    const top = week.sort((a, b) => chgOf(b, b.max) - chgOf(a, a.max)).slice(0, 5);
+    await send(env, (r.text.replace("📈 <b>Статистика сигналів</b>", "🗓 <b>Тижневий звіт</b>") +
+      (top.length ? "\n\n🏆 <b>Найкращі сигнали тижня (пік)</b>\n" + top.map((g) => `• ${esc(g.sym)} ${SIG_TYPES[g.type].split(" ")[0]} пік ${fmtChg(g, chgOf(g, g.max))} · зараз ${fmtChg(g, chgOf(g, g.last))}`).join("\n") : "")).slice(0, 4090),
+      [...(r.kb || []), [{ text: "📋 Меню", callback_data: "m" }]]);
+    await sendCharts(env, env.TG_CHAT);
+  });
 }
 
 async function secretOf(token) {
@@ -1067,6 +1362,10 @@ export default {
       const s = await settings(env);
       if (r?.ok) await send(env, "✅ Бот підключено!\n\n" + menuText(s), mainKb(s));
       return new Response(r?.ok ? `✅ ${VERSION}: бот підключено. Перевір Telegram.` : `❌ Помилка: ${r?.description || "немає відповіді"}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    if (url.pathname === "/report") {
+      if (url.searchParams.get("k") !== (await reportKey(env))) return new Response("forbidden", { status: 403 });
+      return new Response(await reportPage(env), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     }
     return new Response(`${VERSION} працює`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
   },
