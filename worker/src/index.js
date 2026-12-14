@@ -1,10 +1,10 @@
-// TREND RADAR v1.9 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v2.0 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v1.9";
-const UA = { "User-Agent": "TrendRadar/1.9 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.0";
+const UA = { "User-Agent": "TrendRadar/2.0 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -109,12 +109,17 @@ function pack(head, items, tail = "") {
   }
   return t + (tail ? "\n\n" + tail : "");
 }
+// ttl = 0 — без кешу Cloudflare (для цін: мають бути свіжими, і закешована помилка не «застрягне»)
+const NET = {}; // останній код відповіді кожного сервісу — для самодіагностики
 async function getJSON(url, headers = {}, ttl = 120) {
+  let host = "";
+  try { host = new URL(url).host; } catch {}
   try {
-    const r = await fetch(url, { headers: { ...UA, ...headers }, cf: { cacheTtl: ttl, cacheEverything: true } });
-    if (!r.ok) return null;
+    const r = await fetch(url, { headers: { ...UA, ...headers }, ...(ttl > 0 ? { cf: { cacheTtl: ttl, cacheEverything: true } } : {}) });
+    NET[host] = r.status;
+    if (!r.ok) { console.log("HTTP", r.status, host); return null; }
     return await r.json();
-  } catch { return null; }
+  } catch (e) { NET[host] = "ERR " + String(e).slice(0, 60); console.log("FETCH", host, String(e).slice(0, 120)); return null; }
 }
 async function getText(url, ttl = 120) {
   try {
@@ -213,8 +218,12 @@ async function gTrends(env, geo = "US", fromCron = false) {
   const items = parseTrends(xml);
   const aiKey = "ai:" + geo;
   const ai = await kvJSON(env, aiKey, {});
-  const miss = items.filter((x) => !ai[x.q]).slice(0, 15);
+  // AI-пояснення: лише під час планового запуску, не частіше ніж раз на 2 год і не більше 8 нових тем
+  const aiTsKey = "ai:ts:" + geo;
+  const lastAi = fromCron ? +(await env.KV.get(aiTsKey)) || 0 : Infinity;
+  const miss = fromCron && Date.now() - lastAi >= 2 * 36e5 ? items.filter((x) => !ai[x.q]).slice(0, 8) : [];
   if (miss.length) {
+    await env.KV.put(aiTsKey, String(Date.now()));
     const lang = geo === "UA" ? "Ukrainian/Russian" : "English";
     const res = await aiJSON(env,
       `These are Google search trends (${geo}) with related ${lang} news headlines. For each item return an object: ` +
@@ -633,7 +642,7 @@ async function priceFetch(env, sigs, diag = {}) {
   const gt = sigs.filter((g) => g.src === "gt");
   const toks = [...new Set(gt.map((g) => g.tok).filter(Boolean))];
   for (let i = 0; i < toks.length; i += 30) {
-    const L = await getJSON(`https://api.dexscreener.com/tokens/v1/solana/${toks.slice(i, i + 30).join(",")}`, {}, 60);
+    const L = await getJSON(`https://api.dexscreener.com/tokens/v1/solana/${toks.slice(i, i + 30).join(",")}`, {}, 0);
     const best = {};
     for (const p of Array.isArray(L) ? L : []) {
       const v = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
@@ -643,10 +652,16 @@ async function priceFetch(env, sigs, diag = {}) {
     }
     for (const g of gt) if (!out["gt:" + g.ref] && best[g.tok]) out["gt:" + g.ref] = best[g.tok];
   }
+  // запасний №1: Jupiter (головний обмінник Solana) — ціна за адресою токена, до 50 за запит
+  const jupToks = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p && g.tok).map((g) => g.tok))];
+  for (let i = 0; i < jupToks.length; i += 50) {
+    const j = await getJSON(`https://lite-api.jup.ag/price/v3?ids=${jupToks.slice(i, i + 50).join(",")}`, {}, 0);
+    for (const g of gt) if (!out["gt:" + g.ref]?.p && j?.[g.tok]?.usdPrice) out["gt:" + g.ref] = { p: +j[g.tok].usdPrice, liq: j[g.tok].liquidity ?? null };
+  }
   // без адреси токена (старі сигнали) — DexScreener за адресою пулу; заодно дописуємо адресу токена в сигнал
   const noTok = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 60);
   for (let i = 0; i < noTok.length; i += 30) {
-    const j = await getJSON(`https://api.dexscreener.com/latest/dex/pairs/solana/${noTok.slice(i, i + 30).join(",")}`, {}, 60);
+    const j = await getJSON(`https://api.dexscreener.com/latest/dex/pairs/solana/${noTok.slice(i, i + 30).join(",")}`, {}, 0);
     for (const p of j?.pairs || []) {
       out["gt:" + p.pairAddress] = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
       for (const g of gt) if (g.ref === p.pairAddress && !g.tok) g.tok = p.baseToken?.address;
@@ -654,7 +669,7 @@ async function priceFetch(env, sigs, diag = {}) {
   }
   const missGt = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 30);
   for (let i = 0; i < missGt.length; i += 30) {
-    const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${missGt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 60);
+    const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${missGt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 0);
     for (const p of j?.data || []) out["gt:" + p.attributes?.address] = { p: +p.attributes?.base_token_price_usd || null, liq: +p.attributes?.reserve_in_usd || null };
   }
   diag.gt = [gt.filter((g) => out["gt:" + g.ref]?.p).length, gt.length];
@@ -662,11 +677,11 @@ async function priceFetch(env, sigs, diag = {}) {
   const cgs = sigs.filter((g) => g.src === "cg");
   const ids = [...new Set(["bitcoin", "solana", ...cgs.map((g) => g.ref)])];
   for (let i = 0; i < ids.length; i += 100) {
-    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 60);
+    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 0);
     for (const [id, v] of Object.entries(j || {})) if (v?.usd) out["cg:" + id] = { p: +v.usd };
   }
   if (!out["cg:bitcoin"] || cgs.some((g) => !out["cg:" + g.ref])) {
-    const L = await getJSON("https://api.mexc.com/api/v3/ticker/price", {}, 60);
+    const L = await getJSON("https://api.mexc.com/api/v3/ticker/price", {}, 0);
     const m = {};
     for (const x of Array.isArray(L) ? L : []) if (x.symbol.endsWith("USDT")) m[x.symbol.slice(0, -4)] = +x.price;
     if (!out["cg:bitcoin"] && m.BTC) out["cg:bitcoin"] = { p: m.BTC };
@@ -674,6 +689,11 @@ async function priceFetch(env, sigs, diag = {}) {
     for (const g of cgs) if (!out["cg:" + g.ref] && m[String(g.sym).toUpperCase()]) out["cg:" + g.ref] = { p: m[String(g.sym).toUpperCase()] };
   }
   diag.cg = [cgs.filter((g) => out["cg:" + g.ref]).length, cgs.length];
+  if (!out["cg:solana"]) {
+    const j = await getJSON("https://lite-api.jup.ag/price/v3?ids=So11111111111111111111111111111111111111112", {}, 0);
+    const v = j?.So11111111111111111111111111111111111111112?.usdPrice;
+    if (v) out["cg:solana"] = { p: +v };
+  }
   out.mkt = { btc: out["cg:bitcoin"]?.p || null, sol: out["cg:solana"]?.p || null };
   // поштучні: ф'ючерси OKX, лістинги, Polymarket (не більше 6 кожного за запуск)
   const cnt = { okx: 0, cb: 0, pm: 0 };
@@ -681,19 +701,19 @@ async function priceFetch(env, sigs, diag = {}) {
     if (!(g.src in cnt) || cnt[g.src] >= 6 || out[g.src + ":" + g.ref] !== undefined) continue;
     cnt[g.src]++;
     if (g.src === "okx") {
-      const j = await getJSON(`https://www.okx.com/api/v5/market/ticker?instId=${g.ref}`, {}, 60);
+      const j = await getJSON(`https://www.okx.com/api/v5/market/ticker?instId=${g.ref}`, {}, 0);
       out["okx:" + g.ref] = j?.data?.[0]?.last ? { p: +j.data[0].last } : null;
     } else if (g.src === "cb") {
-      const j = await getJSON(`https://api.exchange.coinbase.com/products/${g.ref}-USD/ticker`, {}, 60);
+      const j = await getJSON(`https://api.exchange.coinbase.com/products/${g.ref}-USD/ticker`, {}, 0);
       let px = +j?.price || null;
       if (!px) {
-        const k = await getJSON(`https://api.kraken.com/0/public/Ticker?pair=${g.ref}USD`, {}, 60);
+        const k = await getJSON(`https://api.kraken.com/0/public/Ticker?pair=${g.ref}USD`, {}, 0);
         const r = k?.result && Object.values(k.result)[0];
         px = r ? +r.c?.[0] || null : null;
       }
       out["cb:" + g.ref] = px ? { p: px } : null;
     } else if (g.src === "pm") {
-      const j = await getJSON(`https://gamma-api.polymarket.com/markets/${g.ref}`, {}, 60);
+      const j = await getJSON(`https://gamma-api.polymarket.com/markets/${g.ref}`, {}, 0);
       try { out["pm:" + g.ref] = { p: parseFloat(JSON.parse(j.outcomePrices)[0]) * 100 }; } catch { out["pm:" + g.ref] = null; }
     }
   }
@@ -733,7 +753,7 @@ async function trackSignals(env, sigs, now) {
       else if (!g.m2 && x >= 2) { g.m2 = true; follow.push(`🎯 <b>${esc(g.sym)}</b> — ×${x.toFixed(1)} від сигналу «${SIG_TYPES[g.type]}» ${h} год тому`); }
     }
   }
-  await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length }));
+  await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length, net: { ...NET } }));
   // Якщо джерело цін 3 запуски поспіль не віддало нічого — одне попередження на добу
   const fail = await kvJSON(env, "diag:fail", { gt: 0, cg: 0, warned: "" });
   for (const k of ["gt", "cg"]) fail[k] = diag[k] && diag[k][1] >= 5 && diag[k][0] === 0 ? fail[k] + 1 : 0;
@@ -912,7 +932,7 @@ async function statsView(env, s) {
     const v = verdict(st, t === "early" || t === "meme" ? ctrl : null);
     P.push(`${v.icon} <b>${SIG_TYPES[t]}</b> — ${v.word}\n${explain(st, v)}`);
   }
-  if (diag) P.push(`🔧 Ціни оновлено ${ago(diag.ts)} · мемкоїни ${diag.gt ? `${diag.gt[0]}/${diag.gt[1]} ${diag.gt[0] >= diag.gt[1] * 0.8 ? "✅" : "⚠️"}` : "—"} · монети ${diag.cg ? `${diag.cg[0]}/${diag.cg[1]} ${diag.cg[0] >= diag.cg[1] * 0.8 ? "✅" : "⚠️"}` : "—"}`);
+  if (diag) P.push((diag.net ? "" : "") + `🔧 Ціни оновлено ${ago(diag.ts)} · мемкоїни ${diag.gt ? `${diag.gt[0]}/${diag.gt[1]} ${diag.gt[0] >= diag.gt[1] * 0.8 ? "✅" : "⚠️"}` : "—"} · монети ${diag.cg ? `${diag.cg[0]}/${diag.cg[1]} ${diag.cg[0] >= diag.cg[1] * 0.8 ? "✅" : "⚠️"}` : "—"}`);
   P.push("⚠️ Розрахунки на минулих даних, ціна перевіряється раз на 30 хв – 2 год, витрати враховані приблизно. Це не порада купувати.");
   const recs = s ? makeRecs(sigs, s) : [];
   const kb = [];
@@ -1422,6 +1442,7 @@ async function cron(env) {
   const out = [];
   const safe = async (name, fn) => { try { await fn(); } catch (e) { console.log("cron", name, String(e)); } };
   let sigs = await kvJSON(env, "sig:list", []);
+  if (!(await env.KV.get("report:key"))) await env.KV.put("report:key", await reportKey(env)); // для службової сторінки /diag
 
   // 1) Спершу — оновлення цін уже записаних сигналів (пріоритет на ліміт запитів) + ціни ринку BTC/SOL
   let follow = [], mkt = {}, pxNow = {};
@@ -1558,6 +1579,24 @@ export default {
       const s = await settings(env);
       if (r?.ok) await send(env, "✅ Бот підключено!\n\n" + menuText(s), mainKb(s));
       return new Response(r?.ok ? `✅ ${VERSION}: бот підключено. Перевір Telegram.` : `❌ Помилка: ${r?.description || "немає відповіді"}`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    if (url.pathname === "/diag") {
+      if (url.searchParams.get("k") !== (await reportKey(env))) return new Response("forbidden", { status: 403 });
+      const tests = {
+        dexscreener: "https://api.dexscreener.com/tokens/v1/solana/So11111111111111111111111111111111111111112",
+        jupiter: "https://lite-api.jup.ag/price/v3?ids=So11111111111111111111111111111111111111112",
+        geckoterminal: "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1",
+        coingecko: "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+        mexc: "https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT",
+        okx: "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT",
+        google: "https://trends.google.com/trending/rss?geo=US",
+      };
+      const res = {};
+      for (const [k, u] of Object.entries(tests)) {
+        const t0 = Date.now();
+        try { const r = await fetch(u, { headers: UA }); res[k] = `${r.status} · ${Date.now() - t0} мс`; } catch (e) { res[k] = "ERR " + String(e).slice(0, 80); }
+      }
+      return new Response(JSON.stringify({ version: VERSION, now: new Date().toISOString(), tests: res, lastTrack: await kvJSON(env, "track:diag", null), aiOff: await env.KV.get("ai:off") }, null, 2), { headers: { "Content-Type": "application/json; charset=utf-8" } });
     }
     if (url.pathname === "/report") {
       if (url.searchParams.get("k") !== (await reportKey(env))) return new Response("forbidden", { status: 403 });
