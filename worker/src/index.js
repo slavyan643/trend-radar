@@ -1,10 +1,10 @@
-// TREND RADAR v2.0 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v2.1 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v2.0";
-const UA = { "User-Agent": "TrendRadar/2.0 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.1";
+const UA = { "User-Agent": "TrendRadar/2.1 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -87,6 +87,9 @@ const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").
 const num = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} млн` : n >= 1e3 ? `${Math.round(n / 1e3)} тис.` : `${Math.round(n || 0)}`);
 const usd = (n) => (n >= 1e9 ? `$${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `$${Math.round(n / 1e3)}K` : `$${Math.round(n || 0)}`);
 const pct = (n) => (n == null || isNaN(n) ? "—" : `${n >= 0 ? "+" : ""}${Math.round(n)}%`);
+// ціна з 3 значущими цифрами без «e-7»: 0.000000585 → $0.000000585
+const fp = (n) => { if (!(n > 0)) return "—"; if (n >= 1) return "$" + n.toFixed(2); return "$" + n.toFixed(Math.min(14, 2 - Math.floor(Math.log10(n)))); };
+const fx = (r) => (r == null || !isFinite(r) ? "—" : "×" + (r >= 10 ? Math.round(r) : r.toFixed(r >= 2 ? 1 : 2)));
 const SEP = "\n\n━━━━━━━━━━\n\n";
 
 function ago(ts) {
@@ -276,31 +279,103 @@ function fmtTrend(x, geo = "US") {
   return lines.join("\n");
 }
 
+// ---------- Віральні теми (v2.1) ----------
+// Що «гуде» в інтернеті: Google Trends (США, Британія, Канада, Австралія), Google News (скільки видань пише),
+// Bluesky. Дешевий AI раз на 2 год оцінює: віральність 0–10 і «мем-потенціал» 0–10 (чи можуть з'явитися токени/хайп).
+const VIRAL_GEOS = ["US", "GB", "CA", "AU"];
+async function viralCollect(env) {
+  const by = new Map();
+  const put = (q, f) => {
+    const k = q.toLowerCase().trim();
+    if (!k) return;
+    const c = by.get(k) || { q, traffic: 0, geos: [], news: [], srcCount: 0, posts: 0 };
+    f(c); by.set(k, c);
+  };
+  await Promise.all(VIRAL_GEOS.map(async (geo) => {
+    const xml = await getText(`https://trends.google.com/trending/rss?geo=${geo}`, 300);
+    if (xml) for (const x of parseTrends(xml)) put(x.q, (c) => { c.traffic += x.traffic; c.geos.push(geo); if (!c.news.length) c.news = x.news.slice(0, 2); c.ts = Math.max(c.ts || 0, x.ts); });
+  }));
+  const nx = await getText("https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en", 600);
+  if (nx) for (const b of nx.split("<item>").slice(1, 25)) {
+    const t = decode((b.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "");
+    const link = decode((b.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || "");
+    const srcs = (decode((b.match(/<description>([\s\S]*?)<\/description>/) || [])[1] || "").match(/<li>/g) || []).length;
+    if (t) put(t.replace(/\s+-\s+[^-]+$/, ""), (c) => { c.srcCount = Math.max(c.srcCount, srcs); c.news = c.news.length ? c.news : [{ title: t, url: link, source: "Google News" }]; });
+  }
+  const bs = await getJSON("https://public.api.bsky.app/xrpc/app.bsky.unspecced.getTrends?limit=15", {}, 300);
+  for (const t of bs?.trends || []) put(t.displayName || t.topic, (c) => { c.posts = t.postCount || 0; c.bsky = "https://bsky.app" + (t.link || ""); });
+  return [...by.values()];
+}
+async function viralList(env, fromCron = false) {
+  const cands = await viralCollect(env);
+  const cache = await kvJSON(env, "viral:ai", {});
+  const key = (c) => c.q.toLowerCase().slice(0, 120);
+  const lastAi = fromCron ? +(await env.KV.get("viral:ai:ts")) || 0 : Infinity;
+  const miss = fromCron && Date.now() - lastAi >= 2 * 36e5 ? cands.filter((c) => !cache[key(c)]).sort((a, b) => b.traffic + b.srcCount * 5000 + b.posts * 10 - (a.traffic + a.srcCount * 5000 + a.posts * 10)).slice(0, 20) : [];
+  if (miss.length) {
+    await env.KV.put("viral:ai:ts", String(Date.now()));
+    const res = await aiJSON(env,
+      "Rate each internet topic. Return ONLY a JSON array of objects: " +
+      '{"i": index, "v": virality 0-10 (10 = the whole internet talks about it: celebrity or famous animal death, huge scandal, viral video, internet meme; local politics, routine business news, sports results = 0-3), ' +
+      '"m": meme potential 0-10 (chance people quickly create memecoins, merch or hype around it: famous animals, memes, absurd or emotional stories, celebrities = high; wars, disasters with many victims, elections = low), ' +
+      '"s": true if it is about sports, "kw": 1-2 English words to search crypto tokens named after it, "uk": short Ukrainian title, "why": one short Ukrainian sentence why people talk about it}.\n' +
+      JSON.stringify(miss.map((c, i) => ({ i, q: c.q, news: c.news.map((n) => n.title).slice(0, 2), searches: c.traffic, countries: c.geos.length, outlets: c.srcCount, posts: c.posts }))), 2500, AI_SMALL);
+    if (Array.isArray(res)) {
+      for (const r of res) { const c = miss[r?.i]; if (c) cache[key(c)] = { v: +r.v || 0, m: +r.m || 0, s: !!r.s, kw: String(r.kw || c.q).slice(0, 40), uk: String(r.uk || "").slice(0, 90), why: String(r.why || "").slice(0, 200), t: Date.now() }; }
+      const ent = Object.entries(cache).filter(([, v]) => Date.now() - v.t < 3 * 864e5).slice(-300);
+      await env.KV.put("viral:ai", JSON.stringify(Object.fromEntries(ent)));
+    }
+  }
+  return cands.map((c) => {
+    const a = cache[key(c)];
+    // без AI — проста оцінка за масштабом
+    const h = c.traffic >= 200000 ? 8 : c.traffic >= 50000 || c.geos.length >= 2 || c.srcCount >= 8 || c.posts >= 5000 ? 6 : 3;
+    return { ...c, v: a ? a.v : h, m: a ? a.m : 5, sport: a ? a.s : isSport({ cat: kwCat(c.q + " " + c.news.map((n) => n.title).join(" ")) }), kw: a?.kw || c.q.split(" ").slice(0, 2).join(" "), uk: a?.uk || "", why: a?.why || "", ai: !!a };
+  }).filter((c) => !c.sport && c.v >= 6).sort((a, b) => b.v * 10 + b.m - (a.v * 10 + a.m));
+}
+const fmtViral = (c) => `🔥 <b>${esc(c.uk || c.q)}</b>${c.uk && c.uk.toLowerCase() !== c.q.toLowerCase() ? ` <i>(${esc(c.q)})</i>` : ""}\n` +
+  `    віральність ${c.v}/10 · мем-потенціал ${c.m}/10${c.traffic ? ` · ${num(c.traffic)}+ пошуків (${c.geos.join(", ")})` : ""}${c.srcCount ? ` · ${c.srcCount} видань` : ""}${c.posts ? ` · ${num(c.posts)} постів` : ""}\n` +
+  (c.why ? `    📰 ${esc(c.why)}\n` : c.news[0]?.title ? `    📰 ${esc(c.news[0].title)}\n` : "") +
+  (c.news[0]?.url ? `    <a href="${esc(c.news[0].url)}">новина →</a>` : c.bsky ? `    <a href="${esc(c.bsky)}">Bluesky →</a>` : "");
+
+// ---------- Тема → токен (Jupiter search) ----------
+async function themeTokens(env, kw) {
+  const L = await getJSON(`https://lite-api.jup.ag/tokens/v2/search?query=${encodeURIComponent(kw)}`, {}, 300);
+  const now = Date.now();
+  return (Array.isArray(L) ? L : []).map(jupTok).filter((t) => t.ageH <= 72 && t.liq >= 10000 && (t.holders || 0) >= 100)
+    .sort((a, b) => b.v1 - a.v1).slice(0, 3);
+}
+
+// ---------- Токени Solana з Jupiter (заміна заблокованого GeckoTerminal) ----------
+function jupTok(x) {
+  const s1 = x.stats1h || {}, s6 = x.stats6h || {}, s24 = x.stats24h || {};
+  const created = Date.parse(x.firstPool?.createdAt || x.createdAt || "") || 0;
+  const buyers = +s1.numBuys || 0, sellers = +s1.numSells || 0, org = x.organicScore ?? null;
+  return {
+    addr: x.id, token: x.id, sym: x.symbol || "?", name: x.name || "", price: +x.usdPrice || 0, liq: +x.liquidity || 0, fdv: +x.mcap || +x.fdv || 0,
+    ageH: created ? (Date.now() - created) / 36e5 : 1e9, h1: +s1.priceChange, h6: +s6.priceChange, h24: +s24.priceChange,
+    vol: (+s24.buyVolume || 0) + (+s24.sellVolume || 0), v1: (+s1.buyVolume || 0) + (+s1.sellVolume || 0), v6: (+s6.buyVolume || 0) + (+s6.sellVolume || 0),
+    buyers, sellers, netBuyers: +s1.numNetBuyers || 0, orgBuyers: s1.numOrganicBuyers ?? null, holders: x.holderCount ?? null, holdCh: s1.holderChange ?? null,
+    org, orgLabel: x.organicScoreLabel || "", launch: x.launchpad || "", dex: x.launchpad === "pump.fun" ? "pumpswap" : "",
+    url: `https://dexscreener.com/solana/${x.id}`,
+    fake: buyers >= FAKE_MIN_BUYERS && (sellers < buyers * FAKE_SELL_RATIO || (org != null && org < 15)),
+    fakeWhy: buyers >= FAKE_MIN_BUYERS && sellers < buyers * FAKE_SELL_RATIO ? `продавців лише ${Math.round((sellers / Math.max(buyers, 1)) * 100)}% від покупців` : org != null && org < 15 ? `органічність ${Math.round(org)}/100 — торгують переважно боти` : "",
+    thin: (+x.mcap || 0) > 0 && (+x.liquidity || 0) > 0 && x.liquidity / x.mcap < 0.05,
+  };
+}
+
 // ---------- Мемкоїни (GeckoTerminal) ----------
 async function memes(env, fresh = false) {
+  // v2.1: джерело — Jupiter (GeckoTerminal і DexScreener блокують запити з Cloudflare)
   const load = async () => {
     const seen = new Map();
-    const urls = ["trending_pools?duration=1h&page=1", "trending_pools?duration=24h&page=1", "new_pools?page=1"];
-    for (const u of urls) {
-      const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/${u}`, { Accept: "application/json" }, 60);
-      for (const p of j?.data || []) {
-        const a = p.attributes || {};
-        const addr = a.address;
-        if (!addr || seen.has(addr)) continue;
-        const pc = a.price_change_percentage || {}, vol = a.volume_usd || {}, tx = a.transactions?.h1 || {};
-        seen.set(addr, {
-          addr, sym: String(a.name || "?").split(" / ")[0], h1: +pc.h1, h6: +pc.h6, h24: +pc.h24,
-          vol: +vol.h24 || 0, v1: +vol.h1 || 0, v6: +vol.h6 || 0, buyers: +tx.buyers || 0, sellers: +tx.sellers || 0,
-          liq: +a.reserve_in_usd || 0, fdv: +a.fdv_usd || 0, price: +a.base_token_price_usd || 0,
-          ageH: a.pool_created_at ? (Date.now() - Date.parse(a.pool_created_at)) / 36e5 : 1e9,
-          token: String(p.relationships?.base_token?.data?.id || "").replace(/^solana_/, ""),
-          dex: p.relationships?.dex?.data?.id || "", url: `https://www.geckoterminal.com/solana/pools/${addr}`,
-        });
+    for (const u of ["toptrending/5m?limit=50", "toptrending/1h?limit=50", "toptraded/1h?limit=50"]) {
+      const L = await getJSON(`https://lite-api.jup.ag/tokens/v2/${u}`, {}, 60);
+      for (const x of Array.isArray(L) ? L : []) {
+        if (!x?.id || seen.has(x.id)) continue;
+        const m = jupTok(x);
+        if (m.ageH <= 24 * 30 && !STABLE.test(String(m.sym).toLowerCase())) seen.set(x.id, m);
       }
-    }
-    for (const m of seen.values()) {
-      m.fake = m.buyers >= FAKE_MIN_BUYERS && m.sellers < m.buyers * FAKE_SELL_RATIO;
-      m.thin = m.fdv > 0 && m.liq > 0 && m.liq / m.fdv < 0.05;
     }
     return [...seen.values()].sort((a, b) => b.vol - a.vol);
   };
@@ -349,9 +424,10 @@ function fmtMeme(m, i, boosted) {
   const risky = m.liq && m.liq < MEME_LIQ ? " ⚠️ мала ліквідність" : "";
   return `${i != null ? i + 1 + ". " : ""}🐸 <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу · ${pct(m.h1)} за год\n` +
     `    обсяг ${usd(m.vol)} · ліквідність ${m.liq ? usd(m.liq) : "—"} · капа ${usd(m.fdv)} · вік ${age}${m.dex === "pumpswap" ? " · pump.fun" : ""}${risky}\n` +
-    (m.buyers ? `    за годину: ${m.buyers} покупців / ${m.sellers} продавців · обсяг ${usd(m.v1)}\n` : "") +
+    (m.buyers ? `    за годину: ${m.buyers} покупок / ${m.sellers} продажів · обсяг ${usd(m.v1)}\n` : "") +
+    (m.holders ? `    власників ${num(m.holders)}${m.holdCh != null && isFinite(m.holdCh) ? ` (${pct(m.holdCh)} за год)` : ""}${m.org != null ? ` · органічність ${Math.round(m.org)}/100` : ""} · ціна ${fp(m.price)}\n` : "") +
     (boosted ? "    💰 автори платять за просування на DexScreener\n" : "") +
-    (m.fake ? `    ⚠️ схоже на штучні покупки: продавців лише ${Math.round((m.sellers / m.buyers) * 100)}% від покупців\n` : "") +
+    (m.fake ? `    ⚠️ схоже на штучні покупки: ${m.fakeWhy || `продавців лише ${Math.round((m.sellers / Math.max(m.buyers, 1)) * 100)}% від покупців`}\n` : "") +
     (m.thin ? "    ⚠️ тонка ліквідність відносно капи: ціну легко обвалити\n" : "") +
     `    <a href="${m.url}">графік →</a>`;
 }
@@ -621,8 +697,9 @@ const SIG_TYPES = {
   early: "🌱 Ранні мемкоїни", meme: "🐸 Мемкоїни, що злетіли", interest: "👀 Шукають, ціна стоїть",
   acc: "🧲 Накопичення", oi: "📊 Ф'ючерси OKX", list: "🏦 Нові лістинги", poly: "🎲 Крипто-ставки",
   ctrl: "🧪 Контроль (випадкові мемкоїни)",
+  viral: "🔥 Віральна тема → токен", combo: "👀🛒 Інтерес + купівля",
 };
-const SHORT = { early: "Ранні", meme: "Злетіли", interest: "Шукають", acc: "Накопич", oi: "Ф'ючерси", list: "Лістинги", poly: "Ставки", ctrl: "Контроль" };
+const SHORT = { viral: "Віральні", combo: "Інт+куп", early: "Ранні", meme: "Злетіли", interest: "Шукають", acc: "Накопич", oi: "Ф'ючерси", list: "Лістинги", poly: "Ставки", ctrl: "Контроль" };
 const CPS = [1, 2, 4, 6, 12, 24, 48, 72, 168];
 const LEVELS = [20, 50, 100, 200];
 const EXIT_T = [1, 2, 4, 6, 12, 24];
@@ -638,57 +715,39 @@ const COST = (g) => (g.src === "gt" ? 3 : g.src === "pm" ? 1 : 0.5); // комі
 
 async function priceFetch(env, sigs, diag = {}) {
   const out = {};
-  // мемкоїни: DexScreener за адресою токена (30 за запит), точна пара — за адресою пулу; запасний — GeckoTerminal
+  // токени Solana: Jupiter (ціна токена по всіх живих пулах); запасний — DexScreener, лише найліквідніша пара від $5000.
+  // Ціни «мертвих» пулів (ліквідність ~0) — сміття, тому не беруться.
   const gt = sigs.filter((g) => g.src === "gt");
   const toks = [...new Set(gt.map((g) => g.tok).filter(Boolean))];
-  for (let i = 0; i < toks.length; i += 30) {
-    const L = await getJSON(`https://api.dexscreener.com/tokens/v1/solana/${toks.slice(i, i + 30).join(",")}`, {}, 0);
+  const jp = {};
+  for (let i = 0; i < toks.length; i += 50) {
+    const j = await getJSON(`https://lite-api.jup.ag/price/v3?ids=${toks.slice(i, i + 50).join(",")}`, {}, 0);
+    for (const [k, v] of Object.entries(j || {})) if (v?.usdPrice) jp[k] = { p: +v.usdPrice, liq: v.liquidity ?? null, src: "jup" };
+  }
+  const missT = toks.filter((t) => !jp[t]).slice(0, 60);
+  for (let i = 0; i < missT.length; i += 30) {
+    const L = await getJSON(`https://api.dexscreener.com/tokens/v1/solana/${missT.slice(i, i + 30).join(",")}`, {}, 0);
     const best = {};
-    for (const p of Array.isArray(L) ? L : []) {
-      const v = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
-      out["gt:" + p.pairAddress] = v;
-      const t = p.baseToken?.address;
-      if (t && (!best[t] || (v.liq || 0) > (best[t].liq || 0))) best[t] = v;
-    }
-    for (const g of gt) if (!out["gt:" + g.ref] && best[g.tok]) out["gt:" + g.ref] = best[g.tok];
+    for (const p of Array.isArray(L) ? L : []) { const t = p.baseToken?.address, liq = p.liquidity?.usd || 0; if (t && (!best[t] || liq > best[t].liq)) best[t] = { p: +p.priceUsd || null, liq, src: "dex" }; }
+    for (const [t, v] of Object.entries(best)) jp[t] = v.liq >= 5000 ? v : { p: null, liq: v.liq, src: "dex" };
   }
-  // запасний №1: Jupiter (головний обмінник Solana) — ціна за адресою токена, до 50 за запит
-  const jupToks = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p && g.tok).map((g) => g.tok))];
-  for (let i = 0; i < jupToks.length; i += 50) {
-    const j = await getJSON(`https://lite-api.jup.ag/price/v3?ids=${jupToks.slice(i, i + 50).join(",")}`, {}, 0);
-    for (const g of gt) if (!out["gt:" + g.ref]?.p && j?.[g.tok]?.usdPrice) out["gt:" + g.ref] = { p: +j[g.tok].usdPrice, liq: j[g.tok].liquidity ?? null };
-  }
-  // без адреси токена (старі сигнали) — DexScreener за адресою пулу; заодно дописуємо адресу токена в сигнал
-  const noTok = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 60);
-  for (let i = 0; i < noTok.length; i += 30) {
-    const j = await getJSON(`https://api.dexscreener.com/latest/dex/pairs/solana/${noTok.slice(i, i + 30).join(",")}`, {}, 0);
-    for (const p of j?.pairs || []) {
-      out["gt:" + p.pairAddress] = { p: +p.priceUsd || null, liq: p.liquidity?.usd ?? null };
-      for (const g of gt) if (g.ref === p.pairAddress && !g.tok) g.tok = p.baseToken?.address;
-    }
-  }
-  const missGt = [...new Set(gt.filter((g) => !out["gt:" + g.ref]?.p).map((g) => g.ref))].slice(0, 30);
-  for (let i = 0; i < missGt.length; i += 30) {
-    const j = await getJSON(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${missGt.slice(i, i + 30).join(",")}`, { Accept: "application/json" }, 0);
-    for (const p of j?.data || []) out["gt:" + p.attributes?.address] = { p: +p.attributes?.base_token_price_usd || null, liq: +p.attributes?.reserve_in_usd || null };
-  }
+  for (const g of gt) if (g.tok && jp[g.tok]) out["gt:" + g.ref] = jp[g.tok];
   diag.gt = [gt.filter((g) => out["gt:" + g.ref]?.p).length, gt.length];
-  // звичайні монети + ринок (BTC, SOL): CoinGecko одним запитом; запасний — MEXC (усі ціни одним запитом)
+  // звичайні монети + ринок (BTC, SOL): MEXC (усі ціни одним запитом, стабільно з Cloudflare); запасний — CoinGecko
   const cgs = sigs.filter((g) => g.src === "cg");
-  const ids = [...new Set(["bitcoin", "solana", ...cgs.map((g) => g.ref)])];
-  for (let i = 0; i < ids.length; i += 100) {
-    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 0);
-    for (const [id, v] of Object.entries(j || {})) if (v?.usd) out["cg:" + id] = { p: +v.usd };
-  }
-  if (!out["cg:bitcoin"] || cgs.some((g) => !out["cg:" + g.ref])) {
+  {
     const L = await getJSON("https://api.mexc.com/api/v3/ticker/price", {}, 0);
     const m = {};
     for (const x of Array.isArray(L) ? L : []) if (x.symbol.endsWith("USDT")) m[x.symbol.slice(0, -4)] = +x.price;
-    if (!out["cg:bitcoin"] && m.BTC) out["cg:bitcoin"] = { p: m.BTC };
-    if (!out["cg:solana"] && m.SOL) out["cg:solana"] = { p: m.SOL };
-    for (const g of cgs) if (!out["cg:" + g.ref] && m[String(g.sym).toUpperCase()]) out["cg:" + g.ref] = { p: m[String(g.sym).toUpperCase()] };
+    if (m.BTC) out["cg:bitcoin"] = { p: m.BTC };
+    if (m.SOL) out["cg:solana"] = { p: m.SOL };
+    for (const g of cgs) if (m[String(g.sym).toUpperCase()]) out["cg:" + g.ref] = { p: m[String(g.sym).toUpperCase()] };
   }
-  diag.cg = [cgs.filter((g) => out["cg:" + g.ref]).length, cgs.length];
+  const missIds = [...new Set([...(out["cg:bitcoin"] ? [] : ["bitcoin"]), ...(out["cg:solana"] ? [] : ["solana"]), ...cgs.filter((g) => !out["cg:" + g.ref]).map((g) => g.ref)])];
+  for (let i = 0; i < missIds.length; i += 100) {
+    const j = await getJSON(`https://api.coingecko.com/api/v3/simple/price?ids=${missIds.slice(i, i + 100).join(",")}&vs_currencies=usd`, {}, 0);
+    for (const [id, v] of Object.entries(j || {})) if (v?.usd) out["cg:" + id] = { p: +v.usd };
+  }
   if (!out["cg:solana"]) {
     const j = await getJSON("https://lite-api.jup.ag/price/v3?ids=So11111111111111111111111111111111111111112", {}, 0);
     const v = j?.So11111111111111111111111111111111111111112?.usdPrice;
@@ -731,7 +790,11 @@ async function trackSignals(env, sigs, now) {
     const age = now - g.ts, ageH = age / 36e5;
     // старі сигнали (до v1.7), для яких ціни першої доби не збирались, не беремо в статистику «через добу»
     if (g.lt == null && ageH > 26 && g.p1 == null) g.legacy = true;
+    if (v && g.src === "gt" && v.liq != null && v.liq < 1000) g.rug = true;
     if (!v || v.p == null || (!(v.p > 0) && g.src !== "pm")) continue;
+    // захист від сміттєвих стрибків: ×20 за одне оновлення приймаємо лише від Jupiter при ліквідності від $10K
+    const prev = g.last ?? g.p0;
+    if (g.src === "gt" && prev > 0 && v.p / prev > 20 && !(v.src === "jup" && (v.liq || 0) >= 10000)) { g.jumps = (g.jumps || 0) + 1; continue; }
     const p = v.p, val = g.src === "pm" ? (p - g.p0) * (g.dir || 1) : p / g.p0;
     g.last = p; g.lt = now;
     if (g.max == null || p > g.max) { g.max = p; g.tMax = +ageH.toFixed(1); }
@@ -749,20 +812,22 @@ async function trackSignals(env, sigs, now) {
     if (ageH >= TRACK_DAYS * 24) { g.p7 = p; g.m7 = mk; g.done = true; }
     if (g.src !== "pm" && g.p0 > 0 && g.type !== "ctrl") {
       const x = p / g.p0, h = Math.max(1, Math.round(ageH));
-      if (!g.m5 && x >= 5) { g.m5 = g.m2 = true; follow.push(`🎯 <b>${esc(g.sym)}</b> — ×${x.toFixed(1)} від сигналу «${SIG_TYPES[g.type]}» ${h} год тому`); }
-      else if (!g.m2 && x >= 2) { g.m2 = true; follow.push(`🎯 <b>${esc(g.sym)}</b> — ×${x.toFixed(1)} від сигналу «${SIG_TYPES[g.type]}» ${h} год тому`); }
+      const lvl = x >= 10 && !g.m10 ? 10 : x >= 5 && !g.m5 ? 5 : x >= 2 && !g.m2 ? 2 : 0;
+      if (lvl && (g.src !== "gt" || v.src === "jup")) {
+        g.m2 = true; if (lvl >= 5) g.m5 = true; if (lvl >= 10) g.m10 = true;
+        follow.push(`🎯 <b>${esc(g.sym)}</b> ${fx(x)} · ${fp(g.p0)} → ${fp(p)} · ${SIG_TYPES[g.type]} · ${h} год тому${g.url ? ` · <a href="${esc(g.url)}">графік</a>` : ""}`);
+      }
     }
   }
-  await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length, net: { ...NET } }));
   // Якщо джерело цін 3 запуски поспіль не віддало нічого — одне попередження на добу
-  const fail = await kvJSON(env, "diag:fail", { gt: 0, cg: 0, warned: "" });
+  const fail = (await kvJSON(env, "track:diag", {})).fail || { gt: 0, cg: 0, warned: "" };
   for (const k of ["gt", "cg"]) fail[k] = diag[k] && diag[k][1] >= 5 && diag[k][0] === 0 ? fail[k] + 1 : 0;
   const bad = ["gt", "cg"].filter((k) => fail[k] >= 3);
   if (bad.length && fail.warned !== aiDay()) {
     fail.warned = aiDay();
     follow.push(`⚠️ <b>Не оновлюються ціни</b>: ${bad.map((k) => (k === "gt" ? "мемкоїни" : "монети")).join(", ")} — джерело не відповідає вже 3 запуски поспіль. Статистика по них тимчасово стоїть.`);
   }
-  await env.KV.put("diag:fail", JSON.stringify(fail));
+  await env.KV.put("track:diag", JSON.stringify({ ts: now, ...diag, active: active.length, net: { ...NET }, fail }));
   return { follow, mkt: px.mkt, px };
 }
 
@@ -799,6 +864,7 @@ function typeStats(sigs, type, filter = () => true) {
     rug: pm ? null : share(d1, (g) => g.rug), tPeak: median(d1.map((g) => g.tMax1)),
     exc1: median(d1.map(exc1)), win7: share(d7.map((g) => chgOf(g, g.p7)), (v) => v > 0), med7: median(d7.map((g) => chgOf(g, g.p7))),
     hold: mean(d1.map((g) => r1(g) - COST(g))),
+    x2: share(d1, (g) => (g.max1 ?? g.p1) / g.p0 >= 2), x5: share(d1, (g) => (g.max1 ?? g.p1) / g.p0 >= 5), x10: share(d1, (g) => (g.max1 ?? g.p1) / g.p0 >= 10),
   };
   st.rule = pm ? null : bestRule(d1);
   st.best = [...d1].sort((a, b) => peak1(b) - peak1(a))[0];
@@ -827,6 +893,7 @@ function explain(st, v) {
   }
   t.push(`Через добу в плюсі ${Math.round(st.win1)}%, типовий результат ${pct(st.med1)}${st.exc1 != null ? ` (з поправкою на ринок ${pct(st.exc1)})` : ""}.`);
   t.push(`Але в першу добу +50% і більше було в ${Math.round(st.hit50)}% сигналів${st.tPeak != null ? `, пік у середньому через ${st.tPeak} год` : ""}.`);
+  if (st.x2 != null) t.push(`Ікси за першу добу: ×2+ у ${Math.round(st.x2)}%, ×5+ у ${Math.round(st.x5)}%, ×10+ у ${Math.round(st.x10)}%.`);
   if (st.rug != null && st.rug >= 20) t.push(`«Руг» (−90% або зникла ліквідність): ${Math.round(st.rug)}%.`);
   if (v.ctrlSame != null && st.rule) t.push(`Випадкові монети з тим самим правилом: ${pct(v.ctrlSame)} на угоду — ${st.rule.mean - v.ctrlSame >= 5 ? "сигнал помітно кращий" : "різниці майже немає"}.`);
   if (st.rule) t.push(`💡 Найкраще історично: фіксувати +${st.rule.L}%, інакше виходити через ${st.rule.T} год → ${pct(st.rule.mean)} на угоду в середньому (з витратами ~${COST(st.best || {})}%), у плюсі ${Math.round(st.rule.win)}% угод.`);
@@ -952,11 +1019,12 @@ function factorsView(sigs) {
   return P.join("\n\n").slice(0, 4090);
 }
 async function recentView(env) {
-  const sigs = (await kvJSON(env, "sig:list", [])).filter((g) => g.type !== "ctrl").slice(-15).reverse();
+  const sigs = (await kvJSON(env, "sig:list", [])).filter((g) => g.type !== "ctrl" && !g.legacyNoTok).slice(-15).reverse();
   if (!sigs.length) return "🧾 <b>Останні сигнали</b>\n\nЩе немає записаних сигналів.";
-  const lines = sigs.map((g) => pad(SHORT[g.type], 8) + pad(String(g.sym).slice(0, 8), 9) + pad(fmtChg(g, chgOf(g, g.last)).replace(" п.п.", "пп"), 7, 1) + pad(fmtChg(g, chgOf(g, g.max)).replace(" п.п.", "пп"), 7, 1));
-  return "🧾 <b>Останні сигнали</b> · що з ними зараз\n<pre>" + esc(pad("Тип", 8) + pad("Монета", 9) + pad("Зараз", 7, 1) + pad("Пік", 7, 1) + "\n" + lines.join("\n")) + "</pre>\n" +
-    sigs.slice(0, 8).map((g) => `• ${g.url ? `<a href="${esc(g.url)}">${esc(String(g.sym).slice(0, 30))}</a>` : esc(String(g.sym).slice(0, 30))} — ${ago(g.ts)}${g.fake ? " ⚠️" : ""}${g.rug ? " 💀 руг" : ""}`).join("\n");
+  const m = (g, p) => (g.src === "pm" ? fmtChg(g, chgOf(g, p)).replace(" п.п.", "пп") : fx(p / g.p0));
+  const lines = sigs.map((g) => pad(SHORT[g.type] || g.type, 8) + pad(String(g.sym).slice(0, 8), 9) + pad(m(g, g.last), 7, 1) + pad(m(g, g.max), 7, 1) + pad(m(g, g.min), 7, 1));
+  return "🧾 <b>Останні сигнали</b> · що з ними зараз (×1 = ціна сигналу)\n<pre>" + esc(pad("Тип", 8) + pad("Монета", 9) + pad("Зараз", 7, 1) + pad("Пік", 7, 1) + pad("Мін", 7, 1) + "\n" + lines.join("\n")) + "</pre>\n" +
+    sigs.slice(0, 8).map((g) => `• ${g.url ? `<a href="${esc(g.url)}">${esc(String(g.sym).slice(0, 30))}</a>` : esc(String(g.sym).slice(0, 30))} — ${ago(g.ts)} · ${g.src === "pm" ? "" : fp(g.p0) + " → " + fp(g.last) + " "}${g.fake ? "⚠️" : ""}${g.rug ? "💀" : ""}`).join("\n");
 }
 
 // ---- графіки (QuickChart, картинка) ----
@@ -1032,13 +1100,14 @@ sel.onchange=draw;draw();</script></body></html>`;
 // (ціна сигналу + проковзування), продає за правилом: тейк-профіт, стоп-лос або вихід за часом.
 // Комісії й проковзування враховані з обох боків. Угоди після «закріплення правил» рахуються окремо —
 // це чесна перевірка на нових даних.
-const PF_TYPES = ["early", "meme", "interest", "acc", "oi", "list"];
+const PF_TYPES = ["viral", "early", "meme", "combo", "interest", "acc", "oi", "list"];
 const PF_START = 1000, PF_MAX_OPEN = 10;
 const PF_DEFAULT = {
+  viral: { tp: 50, sl: 30, t: 6 }, combo: { tp: 10, sl: 7, t: 48 },
   early: { tp: 50, sl: 30, t: 4 }, meme: { tp: 50, sl: 30, t: 4 }, interest: { tp: 10, sl: 7, t: 48 },
   acc: { tp: 10, sl: 7, t: 48 }, oi: { tp: 8, sl: 5, t: 24 }, list: { tp: 20, sl: 10, t: 24 },
 };
-const PF_SIZE = (t) => (t === "early" || t === "meme" ? 0.05 : 0.1); // частка рахунку на угоду
+const PF_SIZE = (t) => (t === "early" || t === "meme" || t === "viral" ? 0.05 : 0.1); // частка рахунку на угоду
 const PF_SLIP = (src) => (src === "gt" ? 3 : 0.3); // % з кожного боку (комісія + проковзування)
 const sigId = (g) => `${g.type}:${g.ref}:${g.ts}`;
 const pfRule = (s, t) => (s.cfg?.rules || {})[t] || PF_DEFAULT[t];
@@ -1048,6 +1117,7 @@ function pfNew(now) { return { start: now, types: Object.fromEntries(PF_TYPES.ma
 
 async function paperStep(env, s, sigs, px, now) {
   const pf = await kvJSON(env, "pf", null) || pfNew(now);
+  const snap0 = JSON.stringify(pf);
   for (const t of PF_TYPES) pf.types[t] ||= pfNew(now).types[t];
   const byId = new Map(sigs.map((g) => [sigId(g), g]));
   // 1) виходи з відкритих позицій
@@ -1095,7 +1165,8 @@ async function paperStep(env, s, sigs, px, now) {
     if (!last || now - last[0] >= 2 * 36e5) P.hist.push([now, Math.round(eq * 100) / 100]);
     if (P.hist.length > 360) P.hist = P.hist.slice(-360);
   }
-  await env.KV.put("pf", JSON.stringify(pf));
+  const snap1 = JSON.stringify(pf);
+  if (snap1 !== snap0) await env.KV.put("pf", snap1);
   return pf;
 }
 
@@ -1158,8 +1229,78 @@ async function pfChart(env, chat) {
   return send(env, "Таблиця — кнопка «💼 Віртуальний портфель».", [[{ text: "💼 Портфель", callback_data: "s:pf" }, { text: "⬅️ Меню", callback_data: "m" }]]);
 }
 
+// ---------- 👀🛒 Інтерес + купівля (v2.1) ----------
+// Інтерес: монета в трендах пошуку CoinGecko + згадки у віральних темах. Купівля: на OKX за останні 4 год
+// агресивні покупки (за ринковою ціною) переважають продажі. Сила 1–5.
+async function comboList(env, viral = []) {
+  const L = (await getJSON("https://api.coingecko.com/api/v3/search/trending", {}, 300))?.coins || [];
+  const text = viral.map((c) => `${c.q} ${c.kw} ${c.news.map((n) => n.title).join(" ")}`.toLowerCase()).join(" | ");
+  const out = [];
+  for (const [i, { item: it }] of L.slice(0, 7).entries()) {
+    const sym = String(it.symbol).toUpperCase();
+    const ch = it.data?.price_change_percentage_24h?.usd;
+    let ratio = null;
+    const j = await getJSON(`https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy=${encodeURIComponent(sym)}&instType=SPOT&period=1H`, {}, 300);
+    const d = (j?.data || []).slice(0, 4);
+    const sell = d.reduce((a, r) => a + +r[1], 0), buy = d.reduce((a, r) => a + +r[2], 0);
+    if (sell > 0 && buy > 0) ratio = buy / sell;
+    const symRe = new RegExp(`(^|[^a-z0-9])${sym.toLowerCase().replace(/[^a-z0-9]/g, "")}([^a-z0-9]|$)`);
+    const mention = !!text && (text.includes(String(it.name).toLowerCase()) || (sym.length >= 3 && symRe.test(text)));
+    const score = 1 + (mention ? 1 : 0) + (ratio >= 1.3 ? 1 : 0) + (ratio >= 1.8 ? 1 : 0) + (ch != null && Math.abs(ch) < 10 ? 1 : 0);
+    out.push({ id: it.id, name: it.name, sym, rank: i + 1, mcap: it.market_cap_rank, ch, ratio, mention, score, price: +it.data?.price || 0, url: `https://www.coingecko.com/en/coins/${it.id}` });
+  }
+  return out.sort((a, b) => b.score - a.score || (b.ratio || 0) - (a.ratio || 0));
+}
+const stars = (n) => "★".repeat(n) + "☆".repeat(5 - n);
+const fmtCombo = (x) => `👀🛒 <b>${esc(x.name)}</b> (${esc(x.sym)}) — сила ${stars(x.score)} ${x.score}/5\n` +
+  `    у трендах пошуку CoinGecko #${x.rank}${x.mention ? " · згадується у віральних темах" : ""}\n` +
+  `    покупки/продажі на OKX за 4 год: ${x.ratio ? fx(x.ratio) + (x.ratio >= 1.3 ? " 🟢 переважають покупки" : x.ratio < 0.8 ? " 🔴 переважають продажі" : "") : "— (немає на OKX)"} · ціна за добу ${pct(x.ch)} · ${fp(x.price)}\n` +
+  `    <a href="${x.url}">монета →</a>`;
+
+// ---------- Чистка неправдивих «іксів» (одноразово при переході на v2.1) ----------
+async function migrate21(env, sigs, now) {
+  if ((await env.KV.get("mig:v21")) === "1") return false;
+  for (const g of sigs) {
+    if (g.src !== "gt" || !(g.p0 > 0)) continue;
+    if (!g.tok) { g.done = true; g.legacyNoTok = true; continue; }
+    const bogus = (v) => v != null && v / g.p0 > 50;
+    if (bogus(g.max) && !(g.last / g.p0 > 5)) {
+      g.max = Math.max(g.p0, g.last || g.p0);
+      if (bogus(g.max1)) g.max1 = Math.max(g.p0, g.p1 ?? g.last ?? g.p0);
+      for (const L of Object.keys(g.hit || {})) if (g.p0 * (1 + L / 100) > g.max) delete g.hit[L];
+      g.m2 = g.max / g.p0 >= 2; g.m5 = g.max / g.p0 >= 5; g.m10 = false;
+      g.cleaned = true;
+    }
+  }
+  await env.KV.put("pf", JSON.stringify(pfNew(now))); // портфель стартує заново — у старому були угоди зі сміттєвими цінами
+  await env.KV.put("mig:v21", "1");
+  return true;
+}
+
 // ---------- Екрани ----------
 async function view(env, key) {
+  if (key === "viral") {
+    const L = (await viralList(env)).slice(0, 8);
+    if (!L.length) return "🔥 Зараз немає тем, про які гуде весь інтернет (віральність 6+ з 10).";
+    return pack("🔥 <b>Віральні теми</b> · про що гуде інтернет (без спорту й локальної політики)", L.map(fmtViral),
+      "💡 Мем-потенціал — наскільки ймовірно, що на хвилі теми з'являться токени чи хайп. Кнопка «🔗 Тема → токен» шукає їх.");
+  }
+  if (key === "theme") {
+    const L = (await viralList(env)).filter((c) => c.m >= 5).slice(0, 5);
+    const parts = [];
+    for (const c of L) {
+      const toks = await themeTokens(env, c.kw);
+      parts.push(`🔥 <b>${esc(c.uk || c.q)}</b> · пошук «${esc(c.kw)}»\n` + (toks.length ? toks.map((t, i) => fmtMeme(t, i)).join("\n") : "    свіжих токенів (до 72 год, ліквідність від $10K, 100+ власників) немає"));
+    }
+    if (!parts.length) return "🔗 Немає віральних тем з мем-потенціалом 5+ — шукати токени поки нема для чого.";
+    return pack("🔗 <b>Віральна тема → токен</b> · свіжі токени Solana з назвою теми", parts, "⚠️ Токени на хвилі новин злітають і падають за години. Не порада купувати.");
+  }
+  if (key === "combo") {
+    const L = await comboList(env, await viralList(env));
+    if (!L.length) return "👀🛒 CoinGecko зараз не відповідає. Спробуй «🔄 Оновити».";
+    return pack("👀🛒 <b>Інтерес + купівля</b> · монети в трендах пошуку і чи заходять у них гроші", L.map(fmtCombo),
+      "💡 Сила: +1 у трендах пошуку, +1 згадується у віральних темах, +1/+2 покупки на OKX переважають продажі в 1.3/1.8 раза, +1 ціна ще не виросла (±10% за добу). Сповіщення — від 4/5.");
+  }
   if (key === "us" || key === "ua") {
     const geo = key.toUpperCase();
     const L = (await gTrends(env, geo)).filter((x) => !isSport(x)).slice(0, 8);
@@ -1279,16 +1420,13 @@ async function view(env, key) {
   return "Не зрозумів команду.";
 }
 async function overview(env) {
-  const [tr, mm, mv, pm, bs] = await Promise.all([gTrends(env, "US"), memes(env), movers(env), poly(env), bsky(env)]);
+  const [vr, mm, pf] = await Promise.all([viralList(env), memes(env), kvJSON(env, "pf", null)]);
   const parts = [`🌅 <b>Огляд зараз</b> · ${new Date().toLocaleString("uk-UA", { timeZone: "America/New_York", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" })}`];
-  const trn = tr.filter((x) => !isSport(x));
-  if (trn.length) parts.push("🔥 <b>Google США</b>\n" + trn.slice(0, 5).map((x) => `• <b>${esc(x.uk || x.q)}</b> — ${num(x.traffic)}+${x.why ? ". " + esc(x.why) : ""}`).join("\n"));
-  const hot = mm.filter((m) => m.ageH <= 24 * 7).slice(0, 3);
-  if (hot.length) parts.push("🐸 <b>Мемкоїни</b>\n" + hot.map((m) => `• <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу, обсяг ${usd(m.vol)}`).join("\n"));
-  const up = mv.filter((x) => x.kind === "up").slice(0, 3);
-  if (up.length) parts.push("📈 <b>Акції — лідери росту</b>\n" + up.map((x) => `• <b>$${esc(x.t)}</b> ${pct(x.chg)} · $${x.price.toFixed(2)}`).join("\n"));
-  if (pm.length) parts.push("🎲 <b>Polymarket</b>\n" + pm.slice(0, 3).map((m) => `• ${esc(m.q)} — «Так» ${m.yes != null ? Math.round(m.yes) + "%" : "—"}`).join("\n"));
-  if (bs.length) parts.push("🦋 <b>Bluesky</b>\n" + bs.slice(0, 3).map((t) => `• ${esc(t.t)}`).join("\n"));
+  if (vr.length) parts.push("🔥 <b>Віральні теми</b>\n" + vr.slice(0, 4).map((c) => `• <b>${esc(c.uk || c.q)}</b> — віральність ${c.v}/10, мем ${c.m}/10${c.why ? ". " + esc(c.why) : ""}`).join("\n"));
+  const early = mm.filter(isEarly).slice(0, 3), flown = mm.filter((m) => m.ageH <= 24 * 7 && m.h24 >= MEME_GROWTH).slice(0, 3);
+  if (early.length) parts.push("🌱 <b>Ранні мемкоїни</b>\n" + early.map((m) => `• <b>${esc(m.sym)}</b> ${pct(m.h1)} за год · обсяг за год ${usd(m.v1)} · ${num(m.holders || 0)} власників${m.fake ? " ⚠️" : ""}`).join("\n"));
+  if (flown.length) parts.push("🐸 <b>Злетіли</b>\n" + flown.map((m) => `• <b>${esc(m.sym)}</b> ${pct(m.h24)} за добу · обсяг ${usd(m.vol)}`).join("\n"));
+  if (pf) { const tot = PF_TYPES.reduce((a, t) => a + (pf.types[t] ? pfEq(pf.types[t]) : PF_START), 0); parts.push(`💼 <b>Віртуальний портфель</b>: $${Math.round(tot)} з $${PF_START * PF_TYPES.length} (${pct((tot / (PF_START * PF_TYPES.length) - 1) * 100)})`); }
   return parts.join("\n\n").slice(0, 4000);
 }
 
@@ -1307,7 +1445,8 @@ const send = (env, text, kb) => tg(env, "sendMessage", { chat_id: env.TG_CHAT, t
 const edit = (env, chat, mid, text, kb) => tg(env, "editMessageText", { chat_id: chat, message_id: mid, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
 
 const ALERTS = {
-  alerts: "🔥 Хайп у Google (твої 5 категорій)",
+  viralAlerts: "🔥 Віральна тема → свіжі токени",
+  comboAlerts: "👀🛒 Інтерес + купівля (сила 4–5)",
   memeAlerts: "🐸 Мемкоїни, що злетіли",
   earlyAlerts: "🌱 Ранні мемкоїни (до росту)",
   interestAlerts: "👀 CoinGecko: шукають, ціна стоїть",
@@ -1315,8 +1454,7 @@ const ALERTS = {
   oiAlerts: "📊 Ф'ючерси: OI росте, ціна стоїть",
   accAlerts: "🧲 Накопичення: обсяг росте, ціна стоїть",
   polyAlerts: "🎲 Крипто-ставки: різка зміна ймовірності",
-  devAlerts: "🛠 Нові релізи великих мереж",
-  followAlerts: "🎯 Сигнал виріс ×2 / ×5",
+  followAlerts: "🎯 Сигнал виріс ×2 / ×5 / ×10",
   pfDaily: "💼 Щоденний підсумок портфеля",
   weekly: "🗓 Щотижневий звіт (неділя)",
   hideFake: "🚫 Не надсилати мемкоїни зі штучними покупками",
@@ -1335,28 +1473,23 @@ const rows = (btns, n) => { const r = []; for (let i = 0; i < btns.length; i += 
 function mainKb(s) {
   return [
     [{ text: "🌅 Огляд зараз", callback_data: "v:overview" }],
-    [{ text: "🔥 Google 🇺🇸 США", callback_data: "v:us" }, { text: "🔥 Google 🇺🇦 Україна", callback_data: "v:ua" }],
-    ...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "⭐" : "") + CAT[c], callback_data: "v:cat_" + c })), 3),
-    [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "🚀 DexScreener", callback_data: "v:dex" }, { text: "🪙 CoinGecko", callback_data: "v:coins" }],
-    [{ text: "🏦 Лістинги", callback_data: "v:listings" }, { text: "📊 Ф'ючерси OKX", callback_data: "v:oi" }],
-    [{ text: "🧲 Накопичення", callback_data: "v:acc" }, { text: "🎲 Крипто-ставки", callback_data: "v:polyc" }, { text: "🛠 Розробка", callback_data: "v:dev" }],
-    [{ text: "📈 Акції", callback_data: "v:stocks" }, { text: "🎲 Polymarket", callback_data: "v:poly" }],
-    [{ text: "🦋 Bluesky", callback_data: "v:bsky" }, { text: "🧑‍💻 Hacker News", callback_data: "v:hn" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
-    [{ text: "📱 Додатки", callback_data: "v:apps" }, { text: "🎵 Музика", callback_data: "v:music" }],
+    [{ text: "🔥 Віральні теми", callback_data: "v:viral" }, { text: "🔗 Тема → токен", callback_data: "v:theme" }],
+    [{ text: "🐸 Мемкоїни", callback_data: "v:memes" }, { text: "👀🛒 Інтерес + купівля", callback_data: "v:combo" }],
+    [{ text: "🪙 CoinGecko", callback_data: "v:coins" }, { text: "🏦 Лістинги", callback_data: "v:listings" }, { text: "🛠 GitHub", callback_data: "v:gh" }],
+    [{ text: "📊 Ф'ючерси", callback_data: "v:oi" }, { text: "🧲 Накопичення", callback_data: "v:acc" }, { text: "🎲 Крипто-ставки", callback_data: "v:polyc" }],
     [{ text: "📈 Статистика сигналів", callback_data: "s:stats" }, { text: "🧾 Останні сигнали", callback_data: "v:recent" }],
     [{ text: "🔬 Що впливає", callback_data: "v:factors" }, { text: "📉 Графіки", callback_data: "s:charts" }],
-    [{ text: "💼 Віртуальний портфель", callback_data: "s:pf" }],
-    [{ text: "⭐ Основні ✏️", callback_data: "f" }, { text: "🔔 Сповіщення ⚙️", callback_data: "al" }],
+    [{ text: "💼 Віртуальний портфель", callback_data: "s:pf" }, { text: "🔔 Сповіщення ⚙️", callback_data: "al" }],
   ];
 }
 const backKb = (key) => [[{ text: "⬅️ Меню", callback_data: "m" }, { text: "🔄 Оновити", callback_data: "v:" + key }]];
 const alertKb = (s) => [...Object.entries(ALERTS).map(([k, t]) => [{ text: (s[k] ? "✅ " : "❌ ") + t, callback_data: "x:" + k }]), [{ text: "⬅️ Готово", callback_data: "m" }]];
-const ALERT_TEXT = "🔔 <b>Сповіщення</b> (перевірка кожні 30 хв)\nНатисни, щоб увімкнути або вимкнути:";
+const ALERT_TEXT = "🔔 <b>Сповіщення</b> (мемкоїни — кожні 15 хв, решта — кожні 30 хв)\nНатисни, щоб увімкнути або вимкнути:";
 const favKb = (s) => [...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includes(c) ? "✅ " : "▫️ ") + CAT[c], callback_data: "t:" + c })), 2), [{ text: "⬅️ Готово", callback_data: "m" }]];
 function menuText(s) {
   const on = Object.keys(ALERTS).filter((k) => !OFF_BY_DEFAULT.has(k) && s[k]).length;
   return `🔭 <b>Радар хайпу</b> · ${VERSION}\n\n` +
-    `⭐ Основні: ${s.fav.map((c) => CAT[c]).join(", ")}\n` +
+    `Знайти → стежити → статистика → вибрати найкраще → віртуальний портфель.\n` +
     `🔔 Увімкнено сповіщень: ${on} з ${Object.keys(ALERTS).length - OFF_BY_DEFAULT.size}\n` +
     `Вибери, що показати:`;
 }
@@ -1442,6 +1575,9 @@ async function cron(env) {
   const out = [];
   const safe = async (name, fn) => { try { await fn(); } catch (e) { console.log("cron", name, String(e)); } };
   let sigs = await kvJSON(env, "sig:list", []);
+  // Повний запуск — кожні 30 хв (:00 і :30); між ними легкий (:15, :45) — лише мемкоїни, ціни і портфель
+  const full = new Date(now).getUTCMinutes() % 30 < 15;
+  await safe("migrate", async () => { await migrate21(env, sigs, now); });
   if (!(await env.KV.get("report:key"))) await env.KV.put("report:key", await reportKey(env)); // для службової сторінки /diag
 
   // 1) Спершу — оновлення цін уже записаних сигналів (пріоритет на ліміт запитів) + ціни ринку BTC/SOL
@@ -1456,18 +1592,27 @@ async function cron(env) {
     return true;
   };
 
-  await safe("trends", async () => {
-    const tr = await gTrends(env, "US", true);
-    if (!s.alerts) return;
+  // 🔥 Віральні теми → свіжі токени на їхній хвилі (повний запуск)
+  let viral = [];
+  if (full) await safe("viral", async () => {
+    viral = await viralList(env, true);
+    if (!s.viralAlerts) return;
     let n = 0;
-    for (const x of tr) if (n < 5 && !isSport(x) && s.fav.includes(x.cat) && x.traffic >= TREND_MIN && add("t:" + x.q, fmtTrend(x))) n++;
+    for (const c of viral.filter((c) => c.m >= 6).slice(0, 4)) {
+      if (n >= 3) break;
+      for (const t of await themeTokens(env, c.kw)) {
+        if (n >= 3 || (s.hideFake && t.fake)) continue;
+        if (add("vt:" + t.addr, "🔥🐸 <b>Віральна тема → токен</b>\n" + fmtViral(c) + "\n" + fmtMeme(t) + "\n⚠️ Токени на хвилі новин злітають і падають за години. Не порада купувати.",
+          { type: "viral", src: "gt", ref: t.addr, tok: t.addr, sym: t.sym, p0: t.price, fake: !!t.fake, thin: !!t.thin, liq: Math.round(t.liq), ageH: +t.ageH.toFixed(1), buyers: t.buyers, sellers: t.sellers, holders: t.holders, org: t.org, url: t.url, theme: c.q })) n++;
+      }
+    }
   });
   const slot = Math.floor(now / 18e5) % 4;
   await safe("memes", async () => {
     const all = await memes(env, true);
-    const bset = new Set((await boosts(env)).map((b) => b.token));
-    const ms = (type, m) => ({ type, src: "gt", ref: m.addr, tok: m.token, sym: m.sym, p0: m.price, fake: !!m.fake, thin: !!m.thin, boosted: bset.has(m.token),
-      liq: Math.round(m.liq), ageH: +m.ageH.toFixed(1), buyers: m.buyers, sellers: m.sellers, url: m.url });
+    const bset = new Set(); // DexScreener-бусти недоступні з Cloudflare (429)
+    const ms = (type, m) => ({ type, src: "gt", ref: m.addr, tok: m.token, sym: m.sym, p0: m.price, fake: !!m.fake, thin: !!m.thin, boosted: false,
+      liq: Math.round(m.liq), ageH: +m.ageH.toFixed(1), buyers: m.buyers, sellers: m.sellers, holders: m.holders, org: m.org, url: m.url });
     let n = 0, e = 0;
     for (const m of all) {
       if (s.hideFake && m.fake) continue;
@@ -1477,7 +1622,7 @@ async function cron(env) {
         add("e:" + m.addr, "🌱 <b>Ранній мемкоїн</b> — обсяг і покупці різко ростуть\n" + fmtMeme(m, null, bset.has(m.token)) + "\n⚠️ Дуже ранній і ризикований сигнал. Не порада купувати.", ms("early", m))) e++;
     }
     // Контрольна група: раз на годину тихо записуємо 1 випадковий мемкоїн того ж віку, на який сигналу НЕ було
-    if (slot % 2 === 0) {
+    if (full && slot % 2 === 0) {
       const pool = all.filter((m) => m.ageH <= EARLY_MAX_AGE_H && m.liq >= 20000 && m.price > 0 && !isEarly(m) && !(m.h24 >= MEME_GROWTH) && !sent["c:" + m.addr] && !sent["e:" + m.addr]);
       if (pool.length) {
         const m = pool[Math.floor(Math.random() * pool.length)];
@@ -1486,11 +1631,16 @@ async function cron(env) {
       }
     }
   });
-  await safe("interest", async () => {
+  if (full) await safe("interest", async () => {
     const L = await interestCheck(env);
     if (s.interestAlerts) for (const c of L.slice(0, 2)) add("i:" + c.id, fmtInterest(c), { type: "interest", src: "cg", ref: c.id, sym: c.sym.toUpperCase(), p0: c.price, url: c.url });
   });
-  await safe("poly", async () => {
+  // 👀🛒 Інтерес + купівля (повний запуск)
+  if (full && s.comboAlerts) await safe("combo", async () => {
+    for (const x of (await comboList(env, viral)).filter((x) => x.score >= 4).slice(0, 2))
+      add("k:" + x.id, fmtCombo(x), { type: "combo", src: "cg", ref: x.id, sym: x.sym, p0: x.price, url: x.url });
+  });
+  if (full) await safe("poly", async () => {
     if (!s.polyAlerts) return;
     const hits = (await polyCrypto(env, true)).filter((m) => m.chg != null && Math.abs(m.chg) >= POLY_JUMP && m.vol >= POLY_MIN_VOL && !sent["p:" + m.id]).slice(0, 3);
     if (!hits.length) return;
@@ -1498,7 +1648,7 @@ async function cron(env) {
     hits.forEach((m, i) => add("p:" + m.id, "🎲 <b>Крипто-ставки: різко змінилась ймовірність</b>\n" + fmtPoly({ ...m, q: qs[i] }),
       m.yes != null ? { type: "poly", src: "pm", ref: m.id, sym: String(qs[i]).slice(0, 40), p0: m.yes, dir: m.chg >= 0 ? 1 : -1, url: m.url } : null));
   });
-  if (slot === 0) await safe("listings", async () => {
+  if (full && (slot === 0 || slot === 3)) await safe("listings", async () => {
     const L = await listingsCheck(env);
     if (s.listAlerts) for (const f of L.slice(0, 5)) {
       const px = (await priceFetch(env, [{ src: "cb", ref: f.sym }]))["cb:" + f.sym]?.p;
@@ -1506,17 +1656,13 @@ async function cron(env) {
         px ? { type: "list", src: "cb", ref: f.sym, sym: f.sym, p0: px, url: f.url } : null);
     }
   });
-  if (slot === 2) await safe("acc", async () => {
+  if (full && slot === 2) await safe("acc", async () => {
     const { list, hours } = accChanges(await marketsSnapshot(env));
     if (s.accAlerts && hours) for (const x of list.filter((x) => x.volX >= ACC_VOL_X && Math.abs(x.chg) <= ACC_MAX_PRICE).slice(0, 3))
       add("a:" + x.id, `🧲 <b>Накопичення</b>: обсяг різко виріс, а ціна стоїть\n${fmtAcc(x)}\nЧасто хтось великий набирає або скидає позицію. Напрямок невідомий.`,
         { type: "acc", src: "cg", ref: x.id, sym: x.sym, p0: x.price, url: `https://www.coingecko.com/en/coins/${x.id}` });
   });
-  if (slot === 3) await safe("dev", async () => {
-    const L = await devCheck(env);
-    if (s.devAlerts) for (const x of L.filter((x) => !x.pre).slice(0, 3)) add("d:" + x.repo + x.tag, fmtDev(x) + "\nНове оновлення мережі — часто привід для новин і росту інтересу.");
-  });
-  if (slot === 1) await safe("oi", async () => {
+  if (full && slot === 1) await safe("oi", async () => {
     const ch = oiChanges(await okxSnapshot(env));
     if (s.oiAlerts) for (const x of ch.filter((x) => x.oiChg >= OI_GROWTH && Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 3))
       add("o:" + x.id, `📊 <b>Ф'ючерси OKX: набирають позиції</b>\n${fmtOi(x)} (за ~${Math.round(x.hours)} год)\nВідкритий інтерес різко росте, а ціна стоїть: часто перед сильним рухом. Напрямок невідомий.`,
