@@ -121,7 +121,10 @@ async function getJSON(url, headers = {}, ttl = 120) {
   try { host = new URL(url).host; } catch {}
   if (++SUB > SUB_MAX) { NET[host] = "SKIP"; return null; }
   try {
-    const r = await fetch(url, { headers: { ...UA, ...headers }, ...(ttl > 0 ? { cf: { cacheTtl: ttl, cacheEverything: true } } : {}) });
+    const go = () => fetch(url, { headers: { ...UA, ...headers }, ...(ttl > 0 ? { cf: { cacheTtl: ttl, cacheEverything: true } } : {}) });
+    let r = await go();
+    // спільні IP Cloudflare часто впираються в ліміт: одна повторна спроба через ~1 с
+    if (r.status === 429 && SUB < SUB_MAX - 5) { SUB++; await new Promise((ok) => setTimeout(ok, 900 + Math.random() * 600)); r = await go(); }
     NET[host] = r.status;
     if (!r.ok) { console.log("HTTP", r.status, host); return null; }
     return await r.json();
@@ -568,21 +571,41 @@ async function listingsCheck(env) {
   return found;
 }
 // ---------- Ф'ючерси OKX: відкритий інтерес ----------
+// Ф'ючерси: MEXC (стабільно відповідає Cloudflare); якщо недоступний — OKX.
+// Формат точки: { "SOL-USDT-SWAP": [OI у $, ціна, обсяг за добу у $, ціна 24 год тому] }
 async function okxSnapshot(env, keep = 12) {
-  const [oi, tk] = await Promise.all([
-    getJSON("https://www.okx.com/api/v5/public/open-interest?instType=SWAP", {}, 60),
-    getJSON("https://www.okx.com/api/v5/market/tickers?instType=SWAP", {}, 60),
-  ]);
-  if (!oi?.data || !tk?.data) return null;
-  const T = {};
-  for (const t of tk.data) T[t.instId] = t;
   const d = {};
-  for (const o of oi.data) {
-    const t = T[o.instId];
-    if (/-USDT-SWAP$/.test(o.instId) && t && +t.last) d[o.instId] = [Math.round(+o.oiUsd || 0), +t.last, Math.round((+t.volCcy24h || 0) * +t.last), +t.open24h || 0];
+  let src = "mexc";
+  const mx = await getJSON("https://contract.mexc.com/api/v1/contract/ticker", {}, 60);
+  if (mx?.data?.length) {
+    let cs = await kvJSON(env, "mexc:cs", null);
+    if (!cs || Date.now() - (cs.ts || 0) > 3 * 864e5) {
+      const det = await getJSON("https://contract.mexc.com/api/v1/contract/detail", {}, 3600);
+      if (det?.data?.length) { cs = { ts: Date.now(), m: {} }; for (const c of det.data) if (/_USDT$/.test(c.symbol)) cs.m[c.symbol] = +c.contractSize; await env.KV.put("mexc:cs", JSON.stringify(cs)); }
+    }
+    for (const t of mx.data) {
+      if (!/_USDT$/.test(t.symbol) || !(+t.lastPrice > 0)) continue;
+      const px = +t.lastPrice, size = cs?.m?.[t.symbol] || 0;
+      d[t.symbol.replace("_USDT", "-USDT-SWAP")] = [Math.round((+t.holdVol || 0) * size * px), px, Math.round(+t.amount24 || 0), +(px / (1 + (+t.riseFallRate || 0))).toPrecision(8)];
+    }
+  } else {
+    src = "okx";
+    const [oi, tk] = await Promise.all([
+      getJSON("https://www.okx.com/api/v5/public/open-interest?instType=SWAP", {}, 60),
+      getJSON("https://www.okx.com/api/v5/market/tickers?instType=SWAP", {}, 60),
+    ]);
+    if (!oi?.data || !tk?.data) return null;
+    const T = {};
+    for (const t of tk.data) T[t.instId] = t;
+    for (const o of oi.data) {
+      const t = T[o.instId];
+      if (/-USDT-SWAP$/.test(o.instId) && t && +t.last) d[o.instId] = [Math.round(+o.oiUsd || 0), +t.last, Math.round((+t.volCcy24h || 0) * +t.last), +t.open24h || 0];
+    }
   }
-  const hist = await kvJSON(env, "oi:hist", []);
-  hist.push({ ts: Date.now(), d });
+  if (!Object.keys(d).length) return null;
+  // порівнюємо лише точки з тієї самої біржі (OI на різних біржах різний)
+  const hist = (await kvJSON(env, "oi:hist", [])).filter((h) => (h.src || "okx") === src);
+  hist.push({ ts: Date.now(), src, d });
   while (hist.length > keep) hist.shift();
   await env.KV.put("oi:hist", JSON.stringify(hist));
   return hist;
@@ -600,7 +623,7 @@ function oiChanges(hist) {
   }
   return out.sort((a, b) => b.oiChg - a.oiChg);
 }
-const fmtOi = (x) => `• <a href="https://www.okx.com/trade-swap/${x.id.toLowerCase()}">${esc(x.sym)}</a> OI ${pct(x.oiChg)} · ціна ${pct(x.pxChg)} · OI ${usd(x.oiUsd)}`;
+const fmtOi = (x) => `• <a href="https://futures.mexc.com/exchange/${x.sym}_USDT">${esc(x.sym)}</a> OI ${pct(x.oiChg)} · ціна ${pct(x.pxChg)} · OI ${usd(x.oiUsd)}`;
 // ---------- Інтерес CoinGecko: тренд без росту ціни ----------
 async function interestCheck(env) {
   const L = (await getJSON("https://api.coingecko.com/api/v3/search/trending", {}, 60))?.coins || [];
@@ -744,9 +767,9 @@ async function priceFetch(env, sigs, diag = {}) {
   diag.gt = [gt.filter((g) => out["gt:" + g.ref]?.p).length, gt.length];
   // звичайні монети + ринок (BTC, SOL): MEXC (усі ціни одним запитом, стабільно з Cloudflare); запасний — CoinGecko
   const cgs = sigs.filter((g) => g.src === "cg");
+  const m = {};
   {
     const L = await getJSON("https://api.mexc.com/api/v3/ticker/price", {}, 0);
-    const m = {};
     for (const x of Array.isArray(L) ? L : []) if (x.symbol.endsWith("USDT")) m[x.symbol.slice(0, -4)] = +x.price;
     if (m.BTC) out["cg:bitcoin"] = { p: m.BTC };
     if (m.SOL) out["cg:solana"] = { p: m.SOL };
@@ -766,6 +789,7 @@ async function priceFetch(env, sigs, diag = {}) {
   // поштучні: ф'ючерси OKX, лістинги, Polymarket (не більше 6 кожного за запуск)
   const cnt = { okx: 0, cb: 0, pm: 0, stk: 0 };
   for (const g of sigs) {
+    if (g.src === "okx" && m[g.sym]) { out["okx:" + g.ref] = { p: m[g.sym] }; continue; } // ф'ючерси OKX — ціна з MEXC одним запитом
     if (!(g.src in cnt) || cnt[g.src] >= 6 || out[g.src + ":" + g.ref] !== undefined) continue;
     if (g.src === "stk" && (cnt.stk >= 25 || !env.FINNHUB_KEY)) continue;
     cnt[g.src]++;
@@ -1459,7 +1483,7 @@ async function cryptoScores(env, viral, M, now) {
     }
     if (ch24 != null && Math.abs(ch24) < 5 && (ch4 == null || Math.abs(ch4) < 3)) P = 2; else if (ch24 != null && Math.abs(ch24) < 10) P = 1;
     out.push({ k: "c:" + sym, kind: "c", sym, inst, name: cg?.name || CRYPTO_NAMES[sym]?.split("|")[0] || idBy[sym]?.name || sym, id: cg?.id || idBy[sym]?.id || sym.toLowerCase(),
-      px, ch24, ch4, I: Math.min(4, I), M: Math.min(4, Mn), P, why, wm, url: `https://www.okx.com/trade-swap/${inst.toLowerCase()}` });
+      px, ch24, ch4, I: Math.min(4, I), M: Math.min(4, Mn), P, why, wm, url: `https://www.coingecko.com/en/search?query=${encodeURIComponent(sym)}` });
   }
   // покупки/продажі (OKX) — лише для найкращих кандидатів
   const top = out.filter((x) => x.I + x.M + x.P >= 3 && x.I >= 1).sort((a, b) => b.I + b.M + b.P - (a.I + a.M + a.P)).slice(0, 6);
@@ -1614,9 +1638,9 @@ async function view(env, key) {
   }
   if (key === "oi") {
     const ch = oiChanges(await kvJSON(env, "oi:hist", []));
-    if (!ch.length) return "📊 <b>Ф'ючерси OKX</b>\n\nЗбираю історію відкритого інтересу. Перші дані будуть приблизно через 4 год.";
+    if (!ch.length) return "📊 <b>Ф'ючерси</b>\n\nЗбираю історію відкритого інтересу. Перші дані будуть приблизно через 4 год.";
     const quiet = ch.filter((x) => Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 8);
-    return `📊 <b>Ф'ючерси OKX</b> · зміна за ~${Math.round(ch[0].hours)} год\n\n` +
+    return `📊 <b>Ф'ючерси</b> · зміна за ~${Math.round(ch[0].hours)} год\n\n` +
       "🎯 <b>OI росте, ціна стоїть</b> (набирають позиції)\n" + (quiet.map(fmtOi).join("\n") || "• зараз немає") +
       "\n\n🔥 <b>Найбільший ріст OI</b>\n" + ch.slice(0, 8).map(fmtOi).join("\n") +
       "\n\n💡 OI — сума відкритих угод. Ріст OI при стоячій ціні часто передує сильному руху, але напрямок невідомий.";
@@ -1967,7 +1991,7 @@ async function cron(env) {
     const ch = oiChanges(await kvJSON(env, "oi:hist", []));
     if (s.oiAlerts) for (const x of ch.filter((x) => x.oiChg >= OI_GROWTH && Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 3))
       add("o:" + x.id, `📊 <b>Ф'ючерси OKX: набирають позиції</b>\n${fmtOi(x)} (за ~${Math.round(x.hours)} год)\nВідкритий інтерес різко росте, а ціна стоїть: часто перед сильним рухом. Напрямок невідомий.`,
-        { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://www.okx.com/trade-swap/${x.id.toLowerCase()}` });
+        { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://futures.mexc.com/exchange/${x.sym}_USDT` });
   });
   const warns = follow.filter((x) => x.startsWith("⚠️")), wins = follow.filter((x) => !x.startsWith("⚠️"));
   out.push(...warns);
