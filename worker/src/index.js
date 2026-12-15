@@ -1,10 +1,10 @@
-// TREND RADAR v2.2 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v2.3 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v2.2";
-const UA = { "User-Agent": "TrendRadar/2.2 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.3";
+const UA = { "User-Agent": "TrendRadar/2.3 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -579,12 +579,21 @@ async function okxSnapshot(env, keep = 12) {
   const mx = await getJSON("https://contract.mexc.com/api/v1/contract/ticker", {}, 60);
   if (mx?.data?.length) {
     let cs = await kvJSON(env, "mexc:cs", null);
-    if (!cs || Date.now() - (cs.ts || 0) > 3 * 864e5) {
+    if (!cs?.tf || Date.now() - (cs.ts || 0) > 3 * 864e5) {
       const det = await getJSON("https://contract.mexc.com/api/v1/contract/detail", {}, 3600);
-      if (det?.data?.length) { cs = { ts: Date.now(), m: {} }; for (const c of det.data) if (/_USDT$/.test(c.symbol)) cs.m[c.symbol] = +c.contractSize; await env.KV.put("mexc:cs", JSON.stringify(cs)); }
+      if (det?.data?.length) {
+        cs = { ts: Date.now(), m: {}, tf: [] };
+        for (const c of det.data) if (/_USDT$/.test(c.symbol)) {
+          cs.m[c.symbol] = +c.contractSize;
+          // ф'ючерси на акції, фонди, індекси, золото — не крипта
+          if ((c.conceptPlate || []).some((z) => /tradfi|stock|etf|index|metal|commodit|forex/i.test(z))) cs.tf.push(c.symbol);
+        }
+        await env.KV.put("mexc:cs", JSON.stringify(cs));
+      }
     }
+    const tf = new Set(cs?.tf || []);
     for (const t of mx.data) {
-      if (!/_USDT$/.test(t.symbol) || !(+t.lastPrice > 0)) continue;
+      if (!/_USDT$/.test(t.symbol) || !(+t.lastPrice > 0) || tf.has(t.symbol)) continue;
       const px = +t.lastPrice, size = cs?.m?.[t.symbol] || 0;
       d[t.symbol.replace("_USDT", "-USDT-SWAP")] = [Math.round((+t.holdVol || 0) * size * px), px, Math.round(+t.amount24 || 0), +(px / (1 + (+t.riseFallRate || 0))).toPrecision(8)];
     }
@@ -995,6 +1004,7 @@ function makeRecs(sigs, s) {
   const ctrl = ctrlStats(sigs);
   for (const [type, key] of [["early", "earlyAlerts"], ["interest", "interestAlerts"], ["acc", "accAlerts"], ["oi", "oiAlerts"]]) {
     const st = typeStats(sigs, type);
+    if (!(key in ALERTS)) continue;
     if (st.n1 >= 30 && s[key] && verdict(st, ctrl).icon === "❌") recs.push({ id: "off:" + key, text: `«${SIG_TYPES[type]}» за ${st.n1} сигналами не працює (${explain(st, verdict(st, ctrl)).split(". ")[0]}). Вимкнути ці сповіщення?` });
   }
   return recs.filter((r) => !done.has(r.id));
@@ -1545,7 +1555,7 @@ async function stockScores(env, viral, M, now) {
 }
 
 // сповіщення: ⚡ 8–10 — одразу; 🔮 5–7 — у зведення; 3–4 — тихо, лише в статистику (до 3 за запуск)
-async function preHandle(env, s, L, kind, now, add, sent) {
+async function preHandle(env, s, L, kind, now, add, sent, sigs) {
   const st = await kvJSON(env, "pre", { dig: [] });
   st[kind] = L.slice(0, 15); st[kind + "ts"] = now; st.ts = now; st.dig ||= [];
   let weak = 0;
@@ -1554,19 +1564,58 @@ async function preHandle(env, s, L, kind, now, add, sent) {
     const lv = x.sc >= PRE_STRONG ? 8 : x.sc >= PRE_MED ? 5 : 3, key = `pre:${x.k}:${lv}`;
     if ([8, 5, 3].some((l) => l >= lv && sent[`pre:${x.k}:${l}`] && now - sent[`pre:${x.k}:${l}`] < 24 * 36e5)) continue;
     delete sent[key];
-    if (x.sc >= PRE_STRONG) add(key, "⚡ <b>Сильний сигнал</b> — інтерес росте, гроші заходять, ціна ще стоїть\n" + fmtPre(x) + "\n⚠️ Не порада купувати: сигнал перевіряється статистикою.", preSig(x), !s.preStrong);
+    if (x.sc >= PRE_STRONG) add(key, preCard(sigs, s, x), preSig(x), !s.preStrong);
     else if (x.sc >= PRE_MED) { if (add(key, null, preSig(x), true) && s.preDigest) st.dig.push(preLine(x)); }
     else if (weak < 1 && x.sc >= 4 && add(key, null, preSig(x), true)) weak++;
   }
   st.dig = st.dig.slice(-30);
   await env.KV.put("pre", JSON.stringify(st));
 }
-const preIcon = (sc) => (sc >= PRE_STRONG ? "⚡" : sc >= PRE_MED ? "🔮" : "·");
+// ---- v2.3: короткі картки «висновок → чому → план → історія» ----
+function shortWhy(t) {
+  let m;
+  if ((m = t.match(/згадок у новинах (×[\d.]+)/))) return "новини " + m[1];
+  if ((m = t.match(/^(\d+) згадок у новинах/))) return `у новинах ${m[1]} раз`;
+  if (/щойно потрапила в тренд/.test(t)) return "щойно в тренді CoinGecko";
+  if (/у тренді пошуку CoinGecko/.test(t)) return "шукають на CoinGecko";
+  if ((m = t.match(/віральній темі «(.+)»/))) return `тема «${m[1].slice(0, 25)}»`;
+  if ((m = t.match(/відкрили позицій ([+\-\d%]+)/))) return "позиції " + m[1];
+  if ((m = t.match(/обсяг торгів за добу (×[\d.]+)/))) return "обсяг " + m[1];
+  if ((m = t.match(/переважають продажі (×[\d.]+)/))) return "покупки " + m[1];
+  if ((m = t.match(/інсайдери купили.* на (\S+)/))) return "інсайдери купили на " + m[1];
+  if (/у топі за обсягом/.test(t)) return "топ за обсягом торгів";
+  return t.slice(0, 30);
+}
+const preTags = (x) => [...x.why, ...x.wm].map(shortWhy);
+function planTxt(s, type, p) {
+  const r = pfRule(s, type);
+  return `План: вхід ${fp(p)} · ціль ${fp(p * (1 + r.tp / 100))} (+${r.tp}%) · стоп ${r.sl ? fp(p * (1 - r.sl / 100)) + ` (−${r.sl}%)` : "—"} · до ${r.t} год`;
+}
+function histTxt(sigs, type) {
+  const st = typeStats(sigs, type);
+  if (st.n1 < 10) return `Історія: ще мало даних (${st.n1} з ${MIN_N})`;
+  return `Історія: через добу в плюсі ${Math.round(st.win1)}% таких сигналів (${st.n1} шт.)${st.x2 != null && st.x2 >= 5 ? ` · ×2 у ${Math.round(st.x2)}%` : ""}`;
+}
+// висновок: 🟢 кандидат, 🔴 не входити (підозра або статистика показує, що тип не працює)
+function card(sigs, s, o) {
+  let red = o.bad ? o.badWhy : null;
+  if (!red) { const st = typeStats(sigs, o.type); if (st.n1 >= MIN_N && verdict(st, ctrlStats(sigs)).icon === "❌") red = "такі сигнали за статистикою не працюють"; }
+  const name = o.url ? `<a href="${esc(o.url)}">${esc(o.sym)}</a>` : esc(o.sym);
+  return (red ? `🔴 <b>${name} — НЕ ВХОДИТИ</b>${o.sc ? ` (${o.sc}/10)` : ""}` : `🟢 <b>${name} — ${o.title}</b>${o.sc ? ` (${o.sc}/10)` : ""}`) + "\n" +
+    `Чому: ${esc(o.why)}\n` + (red ? `Чому ні: ${esc(red)}\n` : planTxt(s, o.type, o.p) + "\n") + histTxt(sigs, o.type);
+}
+const preCard = (sigs, s, x) => card(sigs, s, { type: preType(x), sym: x.sym, url: x.url, sc: x.sc, p: x.px, title: "КАНДИДАТ НА КУПІВЛЮ",
+  why: [...preTags(x).slice(0, 4), x.P === 2 ? "ціна стоїть" : `ціна ${pct(x.ch24)} за добу`].join(", ") + (x.kind === "s" ? " (акція)" : "") });
+const memeCard = (sigs, s, m, type, theme) => card(sigs, s, { type, sym: m.sym, url: m.url, p: m.price, bad: !!m.fake, badWhy: m.fakeWhy || "схоже на штучні покупки",
+  title: theme ? `ТОКЕН НА ХВИЛІ «${esc(String(theme).slice(0, 30))}»` : "РАННІЙ МЕМКОЇН (ризик високий)",
+  why: [`вік ${m.ageH < 1 ? Math.round(m.ageH * 60) + " хв" : Math.round(m.ageH) + " год"}`, m.v1 ? `обсяг за год ${usd(m.v1)}` : null, m.buyers ? `${m.buyers} покупок / ${m.sellers} продажів` : null,
+    m.holders ? `${num(m.holders)} власників` : null, m.h1 != null ? `${pct(m.h1)} за год` : null].filter(Boolean).join(", ") });
+const preIcon = (sc) => (sc >= PRE_STRONG ? "🟢" : sc >= PRE_MED ? "🟡" : "·");
 const fmtPre = (x) => `${preIcon(x.sc)} <b>${esc(x.sym)}</b> · ${esc(String(x.name).slice(0, 30))} — <b>${x.sc}/10</b> ${x.kind === "s" ? "📈 акція" : "🪙 крипта"}\n` +
   `    👀 інтерес ${x.I}/4${x.why.length ? ": " + esc(x.why.join(" · ")) : ""}\n` +
   `    💰 гроші ${x.M}/4${x.wm.length ? ": " + esc(x.wm.join(" · ")) : ""}\n` +
   `    💤 ціна ${x.P}/2: ${pct(x.ch24)} за добу${x.ch4 != null ? `, ${pct(x.ch4)} за 4 год` : ""} · ${fp(x.px)} · <a href="${x.url}">графік →</a>`;
-const preLine = (x) => `${preIcon(x.sc)} <b>${esc(x.sym)}</b> ${x.sc}/10 · ${x.kind === "s" ? "акція" : "крипта"} · ${pct(x.ch24)} за добу · ${esc([...x.why, ...x.wm][0] || "")}`;
+const preLine = (x) => `${x.sc >= PRE_STRONG ? "🟢" : "🟡"} <b>${esc(x.sym)}</b> ${x.sc}/10 ${x.kind === "s" ? "акція" : "крипта"} · ${esc(preTags(x).slice(0, 3).join(", "))}`;
 const preType = (x) => (x.kind === "s" ? "stk" : "pre") + (x.sc >= PRE_STRONG ? "8" : x.sc >= PRE_MED ? "5" : "3");
 const preSig = (x) => ({ type: preType(x), src: x.kind === "s" ? "stk" : "cg", ref: x.kind === "s" ? x.sym : x.id, sym: x.sym, p0: x.px, sc: x.sc, sI: x.I, sM: x.M, sP: x.P, url: x.url });
 
@@ -1576,7 +1625,7 @@ async function preView(env) {
   const L = [...(st.c || []), ...(st.s || [])].sort((a, b) => b.sc - a.sc).slice(0, 10);
   if (!L.length) return `🔮 Зараз немає активів, де інтерес і гроші ростуть, а ціна стоїть.\nОновлено ${ago(st.ts)}.`;
   return pack(`🔮 <b>Де може бути ріст</b> · інтерес росте, гроші заходять, ціна ще стоїть\nКрипта — ${ago(st.cts || st.ts)}, акції — ${st.sts ? ago(st.sts) : "ще не було торгів"}`, L.map(fmtPre),
-    "💡 Оцінка = інтерес (0–4) + гроші (0–4) + ціна ще не виросла (0–2). ⚡ 8–10 — сповіщення одразу, 🔮 5–7 — у зведенні о 8:30 і 20:00 за Нью-Йорком. Не порада купувати.");
+    "💡 Оцінка = інтерес (0–4) + гроші (0–4) + ціна ще не виросла (0–2). 🟢 8–10 — кандидат, сповіщення одразу · 🟡 5–7 — спостерігати, зведення о 8:30 і 20:00 · · 3–4 — рано.");
 }
 
 // ---------- Екрани ----------
@@ -1751,15 +1800,10 @@ const send = (env, text, kb) => tg(env, "sendMessage", { chat_id: env.TG_CHAT, t
 const edit = (env, chat, mid, text, kb) => tg(env, "editMessageText", { chat_id: chat, message_id: mid, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
 
 const ALERTS = {
-  preStrong: "⚡ Сильні сигнали 8–10 (крипта й акції) — одразу",
-  preDigest: "🔮 Зведення сигналів 5–7 о 8:30 і 20:00",
+  preStrong: "🟢 Кандидати на купівлю (8–10) — одразу",
+  preDigest: "🟡 Зведення «спостерігати» о 8:30 і 20:00",
   viralAlerts: "🔥 Віральна тема → свіжі токени",
-  earlyAlerts: "🌱 Ранні мемкоїни (до росту)",
-  interestAlerts: "👀 CoinGecko: шукають, ціна стоїть",
-  listAlerts: "🏦 Нові лістинги Coinbase/Kraken",
-  oiAlerts: "📊 Ф'ючерси: OI росте, ціна стоїть",
-  accAlerts: "🧲 Накопичення: обсяг росте, ціна стоїть",
-  polyAlerts: "🎲 Крипто-ставки: різка зміна ймовірності",
+  earlyAlerts: "🌱 Ранні мемкоїни",
   followAlerts: "🎯 Сигнал виріс ×2 / ×5 / ×10",
   pfDaily: "💼 Щоденний підсумок портфеля",
   weekly: "🗓 Щотижневий звіт (неділя)",
@@ -1795,7 +1839,7 @@ const favKb = (s) => [...rows(Object.keys(CAT).map((c) => ({ text: (s.fav.includ
 function menuText(s) {
   const on = Object.keys(ALERTS).filter((k) => !OFF_BY_DEFAULT.has(k) && s[k]).length;
   return `🔭 <b>Радар хайпу</b> · ${VERSION}\n\n` +
-    `Шукаю, де інтерес і гроші ростуть, а ціна ще стоїть: крипта, акції США, мемкоїни.\n⚡ сильні сигнали — одразу, 🔮 середні — у зведенні о 8:30 і 20:00.\n` +
+    `Шукаю, де інтерес і гроші ростуть, а ціна ще стоїть: крипта, акції США, мемкоїни.\n🟢 кандидат — одразу · 🟡 спостерігати — о 8:30 і 20:00 · 🔴 не входити.\n` +
     `🔔 Увімкнено сповіщень: ${on} з ${Object.keys(ALERTS).length - OFF_BY_DEFAULT.size}\n` +
     `Вибери, що показати:`;
 }
@@ -1894,7 +1938,7 @@ async function cron(env) {
   let sentDirty = false;
   const add = (key, text, sig, silent = false) => {
     if (sent[key]) return false;
-    if (text && !silent) out.push(text + (sig ? histLine(sigs, sig.type) : ""));
+    if (text && !silent) out.push(text + (sig && !text.includes("Історія:") ? histLine(sigs, sig.type) : ""));
     sent[key] = now; sentDirty = true;
     if (sig && (sig.p0 > 0 || sig.src === "pm")) sigs.push({ ...sig, ts: now, hr, mk0: mkt[mktOf(sig)] || null });
     return true;
@@ -1911,7 +1955,7 @@ async function cron(env) {
       if (n >= 3) break;
       for (const t of await themeTokens(env, c.kw)) {
         if (n >= 3 || (s.hideFake && t.fake)) continue;
-        if (add("vt:" + t.addr, "🔥🐸 <b>Віральна тема → токен</b>\n" + fmtViral(c) + "\n" + fmtMeme(t) + "\n⚠️ Токени на хвилі новин злітають і падають за години. Не порада купувати.",
+        if (add("vt:" + t.addr, memeCard(sigs, s, t, "viral", c.uk || c.q),
           { type: "viral", src: "gt", ref: t.addr, tok: t.addr, sym: t.sym, p0: t.price, fake: !!t.fake, thin: !!t.thin, liq: Math.round(t.liq), ageH: +t.ageH.toFixed(1), buyers: t.buyers, sellers: t.sellers, holders: t.holders, org: t.org, url: t.url, theme: c.q })) n++;
       }
     }
@@ -1928,7 +1972,7 @@ async function cron(env) {
       if (n < 3 && m.ageH <= MEME_MAX_AGE_H && m.h24 >= MEME_GROWTH && m.vol >= MEME_VOL && m.liq >= MEME_LIQ &&
         add("m:" + m.addr, null, ms("meme", m), true)) n++; // «вже злетіло» — лише в статистику, без сповіщення
       if (s.earlyAlerts && e < 3 && isEarly(m) &&
-        add("e:" + m.addr, "🌱 <b>Ранній мемкоїн</b> — обсяг і покупці різко ростуть\n" + fmtMeme(m, null, bset.has(m.token)) + "\n⚠️ Дуже ранній і ризикований сигнал. Не порада купувати.", ms("early", m))) e++;
+        add("e:" + m.addr, memeCard(sigs, s, m, "early"), ms("early", m))) e++;
     }
     // Контрольна група: раз на годину тихо записуємо 1 випадковий мемкоїн того ж віку, на який сигналу НЕ було
     if (full && slot % 2 === 0) {
@@ -1942,18 +1986,18 @@ async function cron(env) {
   });
   if (full) await safe("interest", async () => {
     const L = await interestCheck(env);
-    if (s.interestAlerts) for (const c of L.slice(0, 2)) add("i:" + c.id, fmtInterest(c), { type: "interest", src: "cg", ref: c.id, sym: c.sym.toUpperCase(), p0: c.price, url: c.url });
+    for (const c of L.slice(0, 2)) add("i:" + c.id, null, { type: "interest", src: "cg", ref: c.id, sym: c.sym.toUpperCase(), p0: c.price, url: c.url }, true);
   });
   // 🔮 Крипта: інтерес + гроші + ціна (кожні 30 хв)
   if (full) await safe("pre", async () => {
     const M = await mentionsUpdate(env, viral, now);
-    await preHandle(env, s, await cryptoScores(env, viral, M, now), "c", now, add, sent);
+    await preHandle(env, s, await cryptoScores(env, viral, M, now), "c", now, add, sent, sigs);
   });
   // 🔮 Акції США: у години торгів, у легких запусках (:15, :45)
   if (!full && usMarket(now)) await safe("stk", async () => {
     const M = await kvJSON(env, "ment", { h: {} });
     const vr = await kvJSON(env, "c:viralLast", []);
-    await preHandle(env, s, await stockScores(env, vr, M, now), "s", now, add, sent);
+    await preHandle(env, s, await stockScores(env, vr, M, now), "s", now, add, sent, sigs);
   });
   await safe("digest", async () => {
     const e = etNow(now), slotD = e.min >= 20 * 60 ? "pm" : e.min >= 8 * 60 + 30 ? "am" : null;
@@ -1961,37 +2005,31 @@ async function cron(env) {
     const st = await kvJSON(env, "pre", null);
     if (!st || st.digTag === e.day + slotD) return;
     st.digTag = e.day + slotD;
-    if (st.dig?.length && s.preDigest) out.push(`🔮 <b>Зведення ${slotD === "am" ? "ранкове" : "вечірнє"}: середні сигнали (5–7)</b>\nІнтерес росте, ціна ще стоїть:\n` + st.dig.slice(-15).join("\n") + "\nДеталі — «🔮 Де може бути ріст».");
+    if (st.dig?.length && s.preDigest) out.push(`🟡 <b>Спостерігати</b> · ${slotD === "am" ? "ранкове" : "вечірнє"} зведення (оцінка 5–7)\n` + st.dig.slice(-15).join("\n") + "\nКупувати рано: інтерес є, але сигнал ще слабкий.");
     st.dig = [];
     await env.KV.put("pre", JSON.stringify(st));
   });
   if (full) await safe("poly", async () => {
-    if (!s.polyAlerts) return;
-    const hits = (await polyCrypto(env, true)).filter((m) => m.chg != null && Math.abs(m.chg) >= POLY_JUMP && m.vol >= POLY_MIN_VOL && !sent["p:" + m.id]).slice(0, 3);
-    if (!hits.length) return;
-    const qs = await translate(env, hits.map((m) => m.q));
-    hits.forEach((m, i) => add("p:" + m.id, "🎲 <b>Крипто-ставки: різко змінилась ймовірність</b>\n" + fmtPoly({ ...m, q: qs[i] }),
-      m.yes != null ? { type: "poly", src: "pm", ref: m.id, sym: String(qs[i]).slice(0, 40), p0: m.yes, dir: m.chg >= 0 ? 1 : -1, url: m.url } : null));
+    // v2.3: без сповіщень — лише в статистику (ставки на «ціна на один день» дають шум)
+    const hits = (await polyCrypto(env, true)).filter((m) => m.chg != null && Math.abs(m.chg) >= POLY_JUMP && m.vol >= POLY_MIN_VOL && !sent["p:" + m.id] && !/up or down|above|below|between|вище|нижче/i.test(m.q)).slice(0, 3);
+    hits.forEach((m) => m.yes != null && add("p:" + m.id, null, { type: "poly", src: "pm", ref: m.id, sym: String(m.q).slice(0, 40), p0: m.yes, dir: m.chg >= 0 ? 1 : -1, url: m.url }, true));
   });
   if (full && (slot === 0 || slot === 3)) await safe("listings", async () => {
     const L = await listingsCheck(env);
-    if (s.listAlerts) for (const f of L.slice(0, 5)) {
+    for (const f of L.slice(0, 5)) {
       const px = (await priceFetch(env, [{ src: "cb", ref: f.sym }]))["cb:" + f.sym]?.p;
-      add("l:" + f.ex + f.sym, `🏦 <b>Новий лістинг на ${f.ex}</b>: <b>${esc(f.sym)}</b>${px ? ` · ціна $${px}` : ""}\nЛістинг на великій біржі часто дає різкий ріст інтересу й обсягу. <a href="${f.url}">торгівля →</a>`,
-        px ? { type: "list", src: "cb", ref: f.sym, sym: f.sym, p0: px, url: f.url } : null);
+      if (px) add("l:" + f.ex + f.sym, null, { type: "list", src: "cb", ref: f.sym, sym: f.sym, p0: px, url: f.url }, true);
     }
   });
   if (full && slot === 2) await safe("acc", async () => {
     const { list, hours } = accChanges(await marketsSnapshot(env));
-    if (s.accAlerts && hours) for (const x of list.filter((x) => x.volX >= ACC_VOL_X && Math.abs(x.chg) <= ACC_MAX_PRICE).slice(0, 3))
-      add("a:" + x.id, `🧲 <b>Накопичення</b>: обсяг різко виріс, а ціна стоїть\n${fmtAcc(x)}\nЧасто хтось великий набирає або скидає позицію. Напрямок невідомий.`,
-        { type: "acc", src: "cg", ref: x.id, sym: x.sym, p0: x.price, url: `https://www.coingecko.com/en/coins/${x.id}` });
+    if (hours) for (const x of list.filter((x) => x.volX >= ACC_VOL_X && Math.abs(x.chg) <= ACC_MAX_PRICE).slice(0, 3))
+      add("a:" + x.id, null, { type: "acc", src: "cg", ref: x.id, sym: x.sym, p0: x.price, url: `https://www.coingecko.com/en/coins/${x.id}` }, true);
   });
   if (full && slot === 1) await safe("oi", async () => {
     const ch = oiChanges(await kvJSON(env, "oi:hist", []));
-    if (s.oiAlerts) for (const x of ch.filter((x) => x.oiChg >= OI_GROWTH && Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 3))
-      add("o:" + x.id, `📊 <b>Ф'ючерси OKX: набирають позиції</b>\n${fmtOi(x)} (за ~${Math.round(x.hours)} год)\nВідкритий інтерес різко росте, а ціна стоїть: часто перед сильним рухом. Напрямок невідомий.`,
-        { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://futures.mexc.com/exchange/${x.sym}_USDT` });
+    for (const x of ch.filter((x) => x.oiChg >= OI_GROWTH && Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 3))
+      add("o:" + x.id, null, { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://futures.mexc.com/exchange/${x.sym}_USDT` }, true);
   });
   const warns = follow.filter((x) => x.startsWith("⚠️")), wins = follow.filter((x) => !x.startsWith("⚠️"));
   out.push(...warns);
