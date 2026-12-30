@@ -1,10 +1,10 @@
-// TREND RADAR v2.5 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v2.6 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v2.5";
-const UA = { "User-Agent": "TrendRadar/2.5 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.6";
+const UA = { "User-Agent": "TrendRadar/2.6 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -866,7 +866,7 @@ async function trackSignals(env, sigs, now) {
       const lvl = x >= 10 && !g.m10 ? 10 : x >= 5 && !g.m5 ? 5 : x >= 2 && !g.m2 ? 2 : 0;
       if (lvl && (g.src !== "gt" || v.src === "jup")) {
         g.m2 = true; if (lvl >= 5) g.m5 = true; if (lvl >= 10) g.m10 = true;
-        follow.push(`🎯 <b>${esc(g.sym)}</b> ${fx(x)} · ${fp(g.p0)} → ${fp(p)} · ${SIG_TYPES[g.type]} · ${h} год тому${g.url ? ` · <a href="${esc(g.url)}">графік</a>` : ""}`);
+        // v2.6: повідомлення про ікси тепер одне на монету — див. followStep()
       }
     }
   }
@@ -1702,10 +1702,10 @@ async function rocketStep(env, s, sigs, now, pxNow, add, loud) {
     cfg.hist.push(now);
     if (!s.rocketAlerts) continue;
     const sig = { type: "rocket", src: "gt", ref: g.ref, tok: g.tok || g.ref, sym: g.sym, p0: p, liq: Math.round(t?.liq || v.liq || g.liq || 0), holders: t?.holders, org: t?.org, url: g.url, from: g.type };
-    if (add("rk:" + g.ref, null, sig, true)) await loud(`🚀🚀 <b>РУХ ЗАРАЗ: <a href="${esc(g.url || "")}">${esc(g.sym)}</a></b>\n` +
-      `Сигнал «${SIG_TYPES[g.type]}» ${h} год тому вже ${fx(x)} і далі росте\n` +
-      `Ціна ${fp(p)}${t ? ` · ліквідність ${usd(t.liq)} · власників ${num(t.holders)} (було ${num(g.holders || 0)})` : ""}\n` +
-      planLoud(p) + "\n⚠️ Дуже ризиковано: більшість таких монет падає за 1–3 дні.");
+    if (add("rk:" + g.ref, null, sig, true)) await loud(`🚀🚀 <b>РУХ ЗАРАЗ: <a href="${esc(g.url || "")}">${esc(g.sym)}</a></b>\n${LINE}\n` +
+      `📍 Сигнал ${h} год тому → вже ${fx(x)} і далі росте\n💵 Ціна: ${fp(p)}\n` +
+      (t ? `💧 Ліквідність: ${usd(t.liq)}\n👥 Власників: ${num(t.holders)} (було ${num(g.holders || 0)})\n` : "") + `${LINE}\n` +
+      `👉 Продай половину на ×2 (${fp(p * 2)})\n👉 Стоп −30% (${fp(p * 0.7)})\n🔔 Слідкую далі: ×2 або 🔴 ВИХОДЬ\n⚠️ Дуже ризиковано: більшість таких монет падає за 1–3 дні.`);
   }
   cfg.hist = cfg.hist.filter((t) => now - t < 864e5);
   await env.KV.put("rk:cfg", JSON.stringify(cfg));
@@ -1728,11 +1728,22 @@ async function exitStep(env, s, sigs, now, pxNow, loud) {
     const name = `<a href="${esc(g.url || "")}">${esc(g.sym)}</a>`;
     let why = null;
     if (g.rug || (g.liq && v.liq != null && v.liq < g.liq * 0.5)) why = "з пулу забирають ліквідність — схоже на руг";
-    else if (x <= 0.7) why = `стоп: −30% від входу (${fp(g.p0)} → ${fp(g.last)})`;
-    else if (mx >= 2 && g.last <= g.max * 0.6) why = `впав на 40% від піку ${fx(mx)}`;
+    else if (x <= 0.7) why = `стоп: −30% від входу (${fp(g.p0)})`;
+    else if (g.half && x <= 1) why = "повернувся до точки входу — забирай решту";
+    else if (mx >= 2 && g.last <= g.max * 0.6) why = `впав на 40% від піку (${fp(g.max)})`;
     else if (now - g.ts >= 24 * 36e5 && !g.half) why = "минула доба без ×2 — виходь";
-    if (why) { g.exitSent = true; await loud(`🔴🔴 <b>ВИХОДЬ: ${name}</b>\n${why}\nЗараз ${fx(x)} від входу · ${fp(g.last)}`); continue; }
-    if (!g.half && x >= 2) { g.half = true; await loud(`✅✅ <b>${name} — ×2! Продай половину</b>\nВхід ${fp(g.p0)} → ${fp(g.last)}\nРешту тримай, поки не прийде 🔴 ВИХОДЬ (стоп тепер — точка входу ${fp(g.p0)})`); }
+    if (why) { g.exitSent = true; await loud(`🔴🔴 <b>${name} — ВИХОДЬ</b>\n${LINE}\n📈 Пік: ${fx(mx)} від входу (${fp(g.max || g.p0)})\n💵 Зараз: ${fx(x)} (${fp(g.last)})\n${LINE}\n❗ ${why}`); continue; }
+    if (!g.half && x >= 2) {
+      g.half = true; g.lvE = 2;
+      await loud(`✅✅ <b>${name} — ×2 від входу 🚀</b>\n${LINE}\n💵 Вхід: ${fp(g.p0)}\n💵 Зараз: ${fp(g.last)}\n${LINE}\n👉 Продай половину. Стоп на решту — точка входу ${fp(g.p0)}\n🔔 Слідкую далі: напишу на ×3 або 🔴 ВИХОДЬ`);
+    } else if (g.half) {
+      const lv = FW_LV.filter((L) => x >= L).pop() || 0;
+      if (lv > (g.lvE || 2)) {
+        g.lvE = lv;
+        await loud(`🎯🎯 <b>${name} — ${fx(x)} від входу 🚀</b>\n${LINE}\n💵 Вхід: ${fp(g.p0)}\n💵 Зараз: ${fp(g.last)}\n📈 ${FW_LV.filter((L) => L <= Math.max(5, lv * 2)).map((L) => `×${L} ${x >= L ? "✅" : "⬜"}`).join("  ")}\n${LINE}\n` +
+          `👉 Продай ще частину, стоп ${fp(Math.max(g.p0, (g.max || g.last) * 0.6))}\n🔔 Слідкую далі: напишу на ×${FW_LV.find((L) => L > lv) || "…"} або 🔴 ВИХОДЬ`);
+      }
+    }
   }
 }
 
@@ -1848,10 +1859,10 @@ async function swTrack(env, s, sigs, now, add, loud) {
     const sig = { type: ws.length >= 3 ? "smart" : "smart2", src: "gt", ref: mint, tok: mint, sym: t.sym, p0: t.price, liq: Math.round(t.liq), holders: t.holders, org: t.org, ageH: +t.ageH.toFixed(1), url: t.url, nw: ws.length };
     if (ws.length < 3) { add("swk:" + mint + "2", null, sig, true); continue; }
     if (!add("swk:" + mint + "3", null, sig, true) || !s.smartAlerts) continue;
-    await loud(`🚀🐋 <b>РОЗУМНІ ГАМАНЦІ КУПУЮТЬ: <a href="${esc(t.url)}">${esc(t.sym)}</a></b>\n` +
-      `${ws.length} гаманці, які раніше рано купували переможців (×2+), купили за останню годину\n` +
-      `Ціна ${fp(t.price)} · ліквідність ${usd(t.liq)} · власників ${num(t.holders)} · вік ${t.ageH < 1 ? Math.round(t.ageH * 60) + " хв" : Math.round(t.ageH) + " год"}${t.fake ? "\n⚠️ схоже на штучні покупки" : ""}\n` +
-      planLoud(t.price) + "\n⚠️ Дуже ризиковано, перевір графік перед входом.");
+    await loud(`🚀🐋 <b>РОЗУМНІ ГАМАНЦІ КУПУЮТЬ: <a href="${esc(t.url)}">${esc(t.sym)}</a></b>\n${LINE}\n` +
+      `🐋 ${ws.length} гаманці, що раніше рано купували переможців (×2+), купили за годину\n💵 Ціна: ${fp(t.price)}\n💧 Ліквідність: ${usd(t.liq)}\n` +
+      `👥 Власників: ${num(t.holders)} · вік ${t.ageH < 1 ? Math.round(t.ageH * 60) + " хв" : Math.round(t.ageH) + " год"}${t.fake ? "\n⚠️ схоже на штучні покупки" : ""}\n${LINE}\n` +
+      `👉 Продай половину на ×2 (${fp(t.price * 2)})\n👉 Стоп −30% (${fp(t.price * 0.7)})\n🔔 Слідкую далі: ×2 або 🔴 ВИХОДЬ\n⚠️ Дуже ризиковано, перевір графік перед входом.`);
   }
 }
 let SENT = {}; // те саме, що «sent» у cron (дедуплікація сповіщень)
@@ -1905,7 +1916,7 @@ async function hlStep(env, s, sigs, now, add, loud, out) {
   if (!ev.length) return;
   const lines = ev.sort((x, y) => Math.abs(y.d) - Math.abs(x.d)).slice(0, 6).map((e) =>
     `${e.side === "ЛОНГ" ? "🟢" : e.side === "ШОРТ" ? "🔴" : "⚪"} <b>${esc(e.c)}</b>: кит ${e.kind}${e.px ? ` (вхід ${fp(e.px)})` : ""} · трейдер +$${e.pnl}M за місяць`);
-  if (s.whaleAlerts) out.push("🐳 <b>Кити Hyperliquid</b> — великі зміни позицій\n" + lines.join("\n"));
+  if (s.whaleAlerts) out.push(`🐳 <b>Кити Hyperliquid</b> — великі зміни позицій\n${LINE}\n` + lines.join("\n"));
   // 3+ кити відкривають ту саму сторону по монеті за 2 год — гучно
   const by = {};
   for (const e of hist) (by[e.c + ":" + e.s] ||= new Set()).add(e.a);
@@ -1916,7 +1927,7 @@ async function hlStep(env, s, sigs, now, add, loud, out) {
     SENT["hl:" + k] = now;
     const o = agg[c] || {};
     if (side === "ЛОНГ") add("hlsig:" + c + now, null, { type: "whale", src: "cg", ref: c.toLowerCase(), sym: c, p0: (cur[[...set][0]]?.[c]?.[2]) || 0 }, true);
-    if (s.whaleAlerts) await loud(`🚀🐳 <b>${set.size} КИТИ ВІДКРИВАЮТЬ ${side}: ${esc(c)}</b>\nЗа останні 2 год — ${set.size} з 42 найприбутковіших трейдерів Hyperliquid\nЗараз у китів по ${esc(c)}: лонг ${usd(o.L || 0)} (${o.nL || 0}) · шорт ${usd(o.S || 0)} (${o.nS || 0})\n⚠️ Кити теж помиляються і можуть хеджувати інші позиції.`);
+    if (s.whaleAlerts) await loud(`🚀🐳 <b>${set.size} КИТИ ВІДКРИВАЮТЬ ${side}: ${esc(c)}</b>\n${LINE}\n🐳 ${set.size} з 42 найприбутковіших трейдерів Hyperliquid за 2 год\n🟢 Лонг у китів: ${usd(o.L || 0)} (${o.nL || 0})\n🔴 Шорт у китів: ${usd(o.S || 0)} (${o.nS || 0})\n${LINE}\n⚠️ Кити теж помиляються і можуть хеджувати інші позиції.`);
   }
 }
 async function whaleView(env) {
@@ -1926,6 +1937,70 @@ async function whaleView(env) {
   return `🐳 <b>Кити Hyperliquid</b> · 42 найприбутковіші трейдери · ${ago(snap.ts)}\n<pre>${esc(pad("Монета", 8) + pad("Лонг", 9, 1) + pad("Шорт", 9, 1) + pad("Хто", 7, 1) + "\n" +
     rows.map((r) => pad(r.c.slice(0, 8), 8) + pad(usd(r.L), 9, 1) + pad(usd(r.S), 9, 1) + pad(`${r.nL}/${r.nS}`, 7, 1)).join("\n"))}</pre>\n` +
     "«Хто» — скільки китів у лонгу / шорту. 🟢 переважає лонг — кити чекають росту.";
+}
+
+
+// ---- v2.6: 🎯 ікси — одне повідомлення на монету; ×3+ гучно і далі супровід до 🔴 ВИХОДЬ ----
+const FW_LV = [2, 3, 5, 10, 20, 50, 100];
+const coinKey = (g) => g.tok || `${g.src}:${String(g.sym || g.ref).toUpperCase()}`;
+const agoTxt = (ms) => { const h = ms / 36e5; return h < 1 ? `${Math.max(1, Math.round(h * 60))} хв тому` : h < 48 ? `${Math.round(h)} год тому` : `${Math.round(h / 24)} дні тому`; };
+const LINE = "━━━━━━━━━━━━";
+async function followStep(env, s, sigs, now, pxNow, loud, out) {
+  if (!s.followAlerts) return;
+  const fw = await kvJSON(env, "fw", {});
+  const groups = {};
+  for (const g of sigs) {
+    if (g.src === "pm" || g.type === "ctrl" || !(g.p0 > 0) || !(g.last > 0)) continue;
+    const k = coinKey(g), o = (groups[k] ||= { first: g, cur: g });
+    if (g.ts < o.first.ts) o.first = g;
+    if ((g.lt || 0) > (o.cur.lt || 0)) o.cur = g;
+  }
+  const quiet = [];
+  // монети з активним 🚀/🐋 супроводжує exitStep (від точки входу) — щоб не дублювати повідомлення
+  const busy = new Set(sigs.filter((g) => ["rocket", "smart"].includes(g.type) && now - g.ts <= 48 * 36e5).map(coinKey));
+  for (const [k, { first: f, cur: c }] of Object.entries(groups)) {
+    if (c.lt !== now) continue; // ціна оновилась саме зараз
+    if (busy.has(k)) { const o = (fw[k] ||= { lv: 0, ts: now }); o.seen = true; o.lv = Math.max(o.lv, FW_LV.filter((L) => c.last / f.p0 >= L).pop() || 0); continue; }
+    if (now - f.ts > TRACK_DAYS * 864e5 && !fw[k]?.on) continue;
+    const p = c.last, x = p / f.p0, name = `<a href="${esc(f.url || c.url || "")}">${esc(f.sym)}</a>`;
+    const o = (fw[k] ||= { lv: 0, ts: now });
+    // перший запуск v2.6: монети, що вже давно мають ікси, не «перезвітуємо» — лише запам'ятовуємо рівень
+    if (o.lv === 0 && !o.seen) { o.seen = true; if (FW_LV.some((L) => x >= L) && now - f.ts > 6 * 36e5 && fw.__init !== 1) { o.lv = FW_LV.filter((L) => x >= L).pop(); if (o.lv >= 3) { o.on = true; o.p3 = p; o.peak = p; } continue; } }
+    const lv = FW_LV.filter((L) => x >= L).pop() || 0;
+    if (lv > o.lv) {
+      o.lv = lv;
+      if (lv === 2) quiet.push(`🎯 <b>${name}</b> ×${x.toFixed(1)} · ${fp(f.p0)} → ${fp(p)} · ${agoTxt(now - f.ts)}`);
+      else {
+        if (!o.on) { o.on = true; o.p3 = p; o.peak = p; }
+        o.peak = Math.max(o.peak || p, p);
+        const stop = Math.max(o.p3 * 0.7, o.peak * 0.6);
+        const marks = FW_LV.filter((L) => L <= Math.max(5, lv * 2)).map((L) => `×${L} ${x >= L ? "✅" : "⬜"}`).join("  ");
+        await loud(`🎯🎯 <b>${name} — ${fx(x)} від першого сигналу</b>\n${LINE}\n` +
+          `💵 Сигнал: ${fp(f.p0)} (${agoTxt(now - f.ts)})\n💵 Зараз:  ${fp(p)}\n📈 ${marks}\n${LINE}\n` +
+          `👉 Якщо тримаєш: продай ${lv === 3 ? "третину" : "ще частину"}, стоп ${fp(stop)}\n` +
+          `👉 Якщо ні: ${lv >= 5 ? "входити пізно — великий ризик відкату" : "вхід тільки на свій ризик, стоп −30%"}\n` +
+          `🔔 Слідкую далі: напишу на ×${FW_LV.find((L) => L > lv) || "…"} або 🔴 ВИХОДЬ`);
+      }
+    }
+    // супровід після ×3
+    if (o.on && !o.exit) {
+      o.peak = Math.max(o.peak || p, p);
+      const v = pxNow["gt:" + c.ref] || {};
+      const liq0 = f.liq || c.liq;
+      let why = null;
+      if (f.src === "gt" && (c.rug || (liq0 && v.liq != null && v.liq < liq0 * 0.5))) why = "з пулу забирають ліквідність — схоже на руг";
+      else if (p <= o.p3 * 0.7) why = `впав на 30% від рівня ×3 (${fp(o.p3)})`;
+      else if (p <= o.peak * 0.6) why = `впав на 40% від піку (${fp(o.peak)})`;
+      if (why) {
+        o.exit = true; o.on = false;
+        await loud(`🔴🔴 <b>${name} — ВИХОДЬ</b>\n${LINE}\n📈 Пік: ${fx(o.peak / f.p0)} (${fp(o.peak)})\n💵 Зараз: ${fx(x)} (${fp(p)})\n${LINE}\n❗ ${why}`);
+      }
+    }
+  }
+  fw.__init = 1;
+  for (const [k, o] of Object.entries(fw)) if (k !== "__init" && now - o.ts > 14 * 864e5) delete fw[k];
+  await env.KV.put("fw", JSON.stringify(fw));
+  if (quiet.length) out.push(`🎯 <b>Відпрацювали ×2</b>\n${LINE}\n` + quiet.slice(0, 8).join("\n"));
 }
 
 // ---------- Екрани ----------
@@ -2108,7 +2183,7 @@ const ALERTS = {
   preStrong: "🟢 Кандидати на купівлю (8–10)",
   viralAlerts: "🔥 Віральна тема → свіжі токени",
   earlyAlerts: "🌱 Ранні мемкоїни",
-  followAlerts: "🎯 Сигнал виріс ×2 / ×5 / ×10",
+  followAlerts: "🎯 Ікси: ×2 тихо, ×3+ гучно і супровід до ВИХОДЬ",
   pfDaily: "💼 Щоденний підсумок портфеля",
   weekly: "🗓 Щотижневий звіт (неділя)",
   hideFake: "🚫 Не надсилати мемкоїни зі штучними покупками",
@@ -2346,9 +2421,8 @@ async function cron(env) {
     for (const x of ch.filter((x) => x.oiChg >= OI_GROWTH && Math.abs(x.pxChg) <= OI_MAX_PRICE).slice(0, 3))
       add("o:" + x.id, null, { type: "oi", src: "okx", ref: x.id, sym: x.sym, p0: x.px, url: `https://futures.mexc.com/exchange/${x.sym}_USDT` }, true);
   });
-  const warns = follow.filter((x) => x.startsWith("⚠️")), wins = follow.filter((x) => !x.startsWith("⚠️"));
-  out.push(...warns);
-  if (s.followAlerts && wins.length) out.push("🎯 <b>Сигнали, що відпрацювали</b>\n" + wins.slice(0, 8).join("\n"));
+  out.push(...follow.filter((x) => x.startsWith("⚠️")));
+  await safe("follow", async () => { await followStep(env, s, sigs, now, pxNow, loud, out); });
 
   // Віртуальний портфель: виходи за правилами і входи на нові сигнали
   let pf = null;
