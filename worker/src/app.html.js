@@ -102,7 +102,8 @@ function render(){
   } else if(TAB==="wl"){
     $("#seg").innerHTML="";
     const L=D.wl||[];
-    m.innerHTML='<div class="h2">Чекаю руху: крипта +15%, акції +8%</div>'+(L.length?L.map(o=>'<div class="card"><div class="row"><div class="ring" style="--p:'+Math.min(100,o.n*25)+';--c:#5b8cff">'+o.n+'</div><div><div class="name">'+H(o.sym)+(o.fired?' <span class="chip">📡 рушила</span>':'')+'</div><div class="sub">'+H(o.why.join(" · "))+'</div></div><div class="pill '+cls(o.chg)+'">'+pct(o.chg)+'<div class="sub">'+H(o.since)+'</div></div></div></div>').join(""):'<div class="empty">Список порожній</div>');
+    const SC=D.scan;
+    m.innerHTML=(SC&&SC.quiet&&SC.quiet.length?'<div class="h2">🔎 Дрібні монети MEXC · '+ago(SC.ts)+'</div><div class="card">'+SC.quiet.slice(0,10).map(l=>'<div style="padding:6px 0;border-bottom:1px solid var(--line)">'+l+'</div>').join("")+'</div>':(SC?'<div class="h2">🔎 Дрібні монети MEXC</div><div class="card sub">Сканую '+SC.n+' дрібних монет кожні 10 хв — поки без сигналів</div>':''))+'<div class="h2">Чекаю руху: крипта +15%, акції +8%</div>'+(L.length?L.map(o=>'<div class="card"><div class="row"><div class="ring" style="--p:'+Math.min(100,o.n*25)+';--c:#5b8cff">'+o.n+'</div><div><div class="name">'+H(o.sym)+(o.fired?' <span class="chip">📡 рушила</span>':'')+'</div><div class="sub">'+H(o.why.join(" · "))+'</div></div><div class="pill '+cls(o.chg)+'">'+pct(o.chg)+'<div class="sub">'+H(o.since)+'</div></div></div></div>').join(""):'<div class="empty">Список порожній</div>');
   } else if(TAB==="whales"){
     $("#seg").innerHTML="";
     const W=D.whales||{agg:[],ev:[]};
