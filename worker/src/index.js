@@ -1,10 +1,10 @@
-// TREND RADAR v2.4 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v2.5 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v2.4";
-const UA = { "User-Agent": "TrendRadar/2.4 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.5";
+const UA = { "User-Agent": "TrendRadar/2.5 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -1737,10 +1737,13 @@ async function exitStep(env, s, sigs, now, pxNow, loud) {
 }
 
 // ---- 🐋 Розумні гаманці Solana (потрібен ключ HELIUS_KEY) ----
+// v2.5: безкоштовний план Helius обмежує запити за секунду — при відмові (429) чекаємо ~1.2 с і пробуємо ще раз
 async function rpc(env, method, params) {
   if (!env.HELIUS_KEY || ++SUB > SUB_MAX) return null;
   try {
-    const r = await fetch(`https://mainnet.helius-rpc.com/?api-key=${env.HELIUS_KEY}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const go = () => fetch(`https://mainnet.helius-rpc.com/?api-key=${env.HELIUS_KEY}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    let r = await go();
+    for (let i = 0; i < 2 && r.status === 429 && SUB < SUB_MAX - 5; i++) { SUB++; await new Promise((ok) => setTimeout(ok, 1200 + i * 800)); r = await go(); }
     NET["helius"] = r.status;
     if (!r.ok) { console.log("HELIUS", method, r.status); return null; }
     const j = await r.json();
@@ -1759,11 +1762,13 @@ function txBuys(tx) {
   for (const b of tx.meta.postTokenBalances || []) if (b.owner === payer) bal[b.mint] = (bal[b.mint] || 0) + (+b.uiTokenAmount?.uiAmount || 0);
   return Object.entries(bal).filter(([m, d]) => d > 0 && !NOT_TOKENS.has(m)).map(([mint]) => ({ w: payer, mint, ts: (tx.blockTime || 0) * 1000 }));
 }
+// по одній транзакції з паузою (а не по 5 одночасно) — щоб не впиратися в ліміт
 async function getTxs(env, sigs) {
   const out = [];
-  for (let i = 0; i < sigs.length; i += 5) {
-    const r = await Promise.all(sigs.slice(i, i + 5).map((s) => rpc(env, "getTransaction", [s, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }])));
-    out.push(...r.filter(Boolean));
+  for (const s of sigs) {
+    const r = await rpc(env, "getTransaction", [s, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]);
+    if (r) out.push(r);
+    await new Promise((ok) => setTimeout(ok, 150));
   }
   return out;
 }
@@ -1780,7 +1785,8 @@ async function buyersBefore(env, mint, T, maxPages) {
     before = L.at(-1).signature;
   }
   if (!found) return null;
-  const txs = await getTxs(env, found.slice(0, 40));
+  const want = found.slice(0, 40), txs = await getTxs(env, want);
+  if (want.length && txs.length < want.length * 0.6) return "retry"; // забагато відмов — розберемо пізніше
   return [...new Set(txs.flatMap(txBuys).filter((b) => b.mint === mint).map((b) => b.w))];
 }
 // крок навчання: беремо 1 токен із нашої історії (переможці й частина невдах) — хто купив його перед сигналом
@@ -1791,13 +1797,16 @@ async function swLearnStep(env, sigs, now) {
   const wins = pool.filter((g) => pathMax(g) >= 2), loss = pool.filter((g) => pathMax(g) < 1.3);
   // на кожного переможця — один невдаха, щоб відсіяти ботів, які купують усе підряд
   const nW = Object.values(W.done).filter((x) => x === 1).length, nL = Object.values(W.done).filter((x) => x === 0).length;
-  const g = (nL < nW && loss.length ? loss : wins)[0] || loss[0];
-  if (!g) return;
-  const isWin = pathMax(g) >= 2 ? 1 : 0;
-  const buyers = await buyersBefore(env, g.tok, g.ts, 25);
-  W.done[g.tok] = buyers ? isWin : -1;
-  for (const w of buyers || []) { const o = (W.w[w] ||= [0, 0]); o[0] += isWin; o[1]++; }
-  W.n++;
+  W.tries ||= {};
+  // v2.5: по 2 токени за запуск
+  for (const g of [(nL < nW && loss.length ? loss : wins)[0] || loss[0], (nL < nW && loss.length ? wins : loss)[0]].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i)) {
+    const isWin = pathMax(g) >= 2 ? 1 : 0;
+    const buyers = await buyersBefore(env, g.tok, g.ts, 25);
+    if (buyers === "retry") { W.tries[g.tok] = (W.tries[g.tok] || 0) + 1; if (W.tries[g.tok] >= 3) W.done[g.tok] = -1; continue; }
+    W.done[g.tok] = buyers ? isWin : -1;
+    for (const w of buyers || []) { const o = (W.w[w] ||= [0, 0]); o[0] += isWin; o[1]++; }
+    W.n++;
+  }
   // тримаємо розмір під контролем: гаманці, що трапились один раз і без перемоги, — прибираємо, коли їх забагато
   const ks = Object.keys(W.w);
   if (ks.length > 6000) for (const k of ks) if (W.w[k][1] === 1 && W.w[k][0] === 0) delete W.w[k];
