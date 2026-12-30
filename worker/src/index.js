@@ -1,10 +1,11 @@
-// TREND RADAR v2.8 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+import { APP_HTML } from "./app.html.js";
+// TREND RADAR v2.9 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v2.8";
-const UA = { "User-Agent": "TrendRadar/2.8 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v2.9";
+const UA = { "User-Agent": "TrendRadar/2.9 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -1685,6 +1686,7 @@ async function sendLoud(env, text) {
   const r = await tg(env, "sendMessage", { chat_id: env.TG_CHAT, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true,
     reply_markup: { inline_keyboard: [[{ text: "📋 Меню", callback_data: "m" }]] } });
   if (r?.ok && r.result?.message_id) await tg(env, "pinChatMessage", { chat_id: env.TG_CHAT, message_id: r.result.message_id, disable_notification: true });
+  await loudUsers(env, text);
   return r;
 }
 const planLoud = (p) => `План: продай половину на ×2 (${fp(p * 2)}) · стоп −30% (${fp(p * 0.7)}) · решту — до сигналу 🔴 ВИХОДЬ`;
@@ -2321,6 +2323,129 @@ async function alphaView(env) {
     "\n💡 Бал: 🐋 гаманці + 🐳 кити + 🔮 інтерес і гроші + 📡 ознаки − ризик − «вже виросла». Не порада купувати.";
 }
 
+
+// =====================================================================
+// v2.9 — 📲 Telegram Mini App + доступ для людей, яким ти дозволиш
+// =====================================================================
+const APP_URL = "https://trend-radar-bot.slavyan643.workers.dev/app";
+const appBtn = (text = "📲 Відкрити радар") => ({ text, web_app: { url: APP_URL } });
+async function hmac(key, data) {
+  const k = await crypto.subtle.importKey("raw", typeof key === "string" ? new TextEncoder().encode(key) : key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(data)));
+}
+// перевірка підпису Telegram (initData): лише справжній Telegram-користувач, підпис не старший за 2 доби
+async function tgUser(env, initData) {
+  try {
+    const p = new URLSearchParams(initData || ""), hash = p.get("hash");
+    if (!hash) return null;
+    p.delete("hash");
+    const dcs = [...p.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
+    const secret = await hmac("WebAppData", env.TG_TOKEN);
+    const calc = [...(await hmac(secret, dcs))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (calc !== hash) return null;
+    if (Date.now() / 1000 - +p.get("auth_date") > 2 * 86400) return null;
+    return JSON.parse(p.get("user") || "null");
+  } catch { return null; }
+}
+async function appAccess(env, initData) {
+  const u = await tgUser(env, initData);
+  if (!u) return null;
+  if (String(u.id) === String(env.TG_CHAT)) return { u, owner: true };
+  const users = await kvJSON(env, "users", {});
+  return users[u.id] ? { u, owner: false } : null;
+}
+const uName = (u) => [u.first_name, u.last_name].filter(Boolean).join(" ") + (u.username ? ` (@${u.username})` : "");
+// гучні — також людям з доступом, у кого ввімкнено
+async function loudUsers(env, text) {
+  const users = await kvJSON(env, "users", {});
+  for (const [id, x] of Object.entries(users)) if (x.alerts) await tg(env, "sendMessage", { chat_id: id, text: text.slice(0, 4096), parse_mode: "HTML", disable_web_page_preview: true, reply_markup: { inline_keyboard: [[appBtn("📲 Відкрити")]] } });
+}
+async function setMenu(env, chatId) {
+  await tg(env, "setChatMenuButton", { chat_id: chatId, menu_button: { type: "web_app", text: "📲 Радар", web_app: { url: APP_URL } } });
+}
+// /start від інших людей: запит власнику з кнопками ✅ / ❌
+async function guestMessage(env, m) {
+  const u = m.from || {}, users = await kvJSON(env, "users", {});
+  if (users[u.id]) return tg(env, "sendMessage", { chat_id: m.chat.id, text: "📡 <b>Радар хайпу</b>\nНатисни кнопку, щоб відкрити.", parse_mode: "HTML", reply_markup: { inline_keyboard: [[appBtn()]] } });
+  const req = await kvJSON(env, "users:req", {});
+  if (req[u.id] && Date.now() - (req[u.id].t || req[u.id]) < 864e5) return tg(env, "sendMessage", { chat_id: m.chat.id, text: "⏳ Запит уже надіслано. Чекай підтвердження." });
+  req[u.id] = { t: Date.now(), name: uName(u) };
+  await env.KV.put("users:req", JSON.stringify(req));
+  await tg(env, "sendMessage", { chat_id: m.chat.id, text: "👋 Це приватний радар. Я надіслав запит власнику — коли він дозволить, тут з'явиться кнопка «📲 Радар»." });
+  await tg(env, "sendMessage", { chat_id: env.TG_CHAT, text: `🔑 <b>Запит на доступ</b>\n👤 ${esc(uName(u))}\nID: <code>${u.id}</code>`, parse_mode: "HTML",
+    reply_markup: { inline_keyboard: [[{ text: "✅ Дозволити", callback_data: `acc:${u.id}` }, { text: "❌ Відмовити", callback_data: `rej:${u.id}` }]] } });
+}
+async function accessCallback(env, d, chat, mid) {
+  const [act, id] = d.split(":");
+  const users = await kvJSON(env, "users", {}), req = await kvJSON(env, "users:req", {});
+  const nm = req[id]?.name;
+  delete req[id];
+  await env.KV.put("users:req", JSON.stringify(req));
+  if (act === "rej") { await edit(env, chat, mid, `❌ Доступ не надано (ID ${esc(id)}).`); return; }
+  if (act === "del") { delete users[id]; await env.KV.put("users", JSON.stringify(users)); await tg(env, "setChatMenuButton", { chat_id: id, menu_button: { type: "default" } }); await edit(env, chat, mid, `🗑 Доступ забрано (ID ${esc(id)}).`); return; }
+  users[id] = { name: nm || `ID ${id}`, ts: Date.now(), alerts: true };
+  await env.KV.put("users", JSON.stringify(users));
+  await setMenu(env, id);
+  await tg(env, "sendMessage", { chat_id: id, text: "✅ <b>Доступ відкрито!</b>\nТисни «📲 Радар» внизу або кнопку нижче. Гучні сигнали 🚀 приходитимуть сюди.", parse_mode: "HTML", reply_markup: { inline_keyboard: [[appBtn()]] } });
+  await edit(env, chat, mid, `✅ Доступ надано: ${esc(users[id].name)}\nКерувати — у мініаппі ⚙️ або кнопкою нижче.`, [[{ text: "🗑 Забрати доступ", callback_data: `del:${id}` }]]);
+}
+// ---- дані для мініаппа одним запитом ----
+async function appData(env, acc) {
+  const now = Date.now();
+  const [sigs, alpha, wl, hl, st, sw, pf, users] = await Promise.all([kvJSON(env, "sig:list", []), kvJSON(env, "alpha", {}), kvJSON(env, "wl", {}), kvJSON(env, "hl:snap", { agg: {}, ev: [], p: {} }),
+    kvJSON(env, "sw:st", { buys: {}, sells: {} }), kvJSON(env, "sw:w", { w: {}, done: {} }), kvJSON(env, "pf", null), kvJSON(env, "users", {})]);
+  const pathOf = (o) => {
+    const g = sigs.filter((x) => x.path && (o.kind === "m" ? x.tok === o.tok : String(x.sym).toUpperCase() === o.sym && x.src !== "gt")).sort((a, b) => a.ts - b.ts)[0];
+    return g ? [[0, 1], ...Object.entries(g.path).map(([h, v]) => [+h, +v]).sort((a, b) => a[0] - b[0])] : null;
+  };
+  const AL = {};
+  for (const c of ["e", "m", "d"]) AL[c] = (alpha[c] || []).map((o) => ({ ...o, cat: c, path: pathOf(o) }));
+  const alphaBt = ["e", "m", "d"].map((c) => {
+    const G = sigs.filter((g) => g.type === "al_" + c && g.path);
+    const med = (h) => { const v = G.map((g) => g.path[h]).filter((x) => x != null).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : null; };
+    return { c: { e: "🌱", m: "🚀", d: "🔻" }[c], n: G.length, v: [med(1), med(4), med(24), med(168)] };
+  });
+  const T = (v) => (typeof v === "number" ? v : v?.t || 0);
+  const symOf = (mint) => sigs.find((g) => g.tok === mint) || null;
+  const buys = Object.entries(st.buys || {}).map(([mint, o]) => {
+    const e = Object.values(o), g = symOf(mint);
+    return { mint, n: e.length, usd: e.reduce((a, v) => a + (v?.usd || 0), 0), t: Math.max(...e.map(T)), sells: Object.keys(st.sells?.[mint] || {}).length, sym: g?.sym || mint.slice(0, 4) + "…" + mint.slice(-4), url: g?.url || `https://dexscreener.com/solana/${mint}` };
+  }).sort((a, b) => b.n - a.n || b.t - a.t).slice(0, 15);
+  const scores = Object.entries(walletScores(sigs)).sort((a, b) => b[1].score - a[1].score).slice(0, 12).map(([w, o]) => ({ w, ...o }));
+  const stats = Object.keys(SIG_TYPES).filter((t) => t !== "ctrl").map((t) => { const s = typeStats(sigs, t); return { t: SHORT[t] || t, n: s.n, win: s.n1 ? s.win1 : null, med: s.n1 ? s.med1 : null, x2: s.n1 ? s.x2 : null }; }).filter((r) => r.n > 0).sort((a, b) => b.n - a.n);
+  const pfRows = pf ? PF_TYPES.filter((t) => pf.types[t]).map((t) => { const P = pf.types[t], eq = pfEq(P); return { t: SHORT[t] || t, chg: (eq / PF_START - 1) * 100, n: P.closed.length, win: P.closed.length ? Math.round((P.closed.filter((c) => c.pnl > 0).length / P.closed.length) * 100) : null }; }) : [];
+  const s = acc.owner ? await settings(env) : null;
+  return {
+    now, version: VERSION, me: { owner: acc.owner, name: acc.u.first_name },
+    alpha: AL, alphaBt,
+    wl: Object.values(wl).sort((a, b) => Object.keys(b.why).length - Object.keys(a.why).length || b.last - a.last).slice(0, 30).map((o) => ({ sym: o.sym, n: Object.keys(o.why).length, why: Object.keys(o.why).map((t) => WL_TYPES[t]), chg: o.px && o.p0 ? (o.px / o.p0 - 1) * 100 : null, since: agoTxt(now - o.ts), fired: !!o.fired })),
+    whales: { n: Object.keys(hl.p || {}).length, agg: Object.entries(hl.agg || {}).map(([c, o]) => ({ c, ...o })).sort((a, b) => b.L + b.S - (a.L + a.S)).slice(0, 15), ev: (hl.ev || []).slice(-12).reverse() },
+    smart: { seed: SW_SEED.length, mine: ((await kvJSON(env, "watch", { sol: [] })).sol || []).length, found: smartList(sw).length, buys, scores },
+    stats, pf: pfRows,
+    settings: s ? Object.entries(ALERTS).map(([k, t]) => ({ k, t, on: !!s[k] })) : null,
+    users: acc.owner ? Object.entries(users).map(([id, x]) => ({ id, ...x })) : null,
+  };
+}
+async function appApi(env, req, path) {
+  const b = await req.json().catch(() => ({}));
+  const acc = await appAccess(env, b.initData);
+  if (!acc) return new Response("forbidden", { status: 403 });
+  if (path === "/api/data") return new Response(JSON.stringify(await appData(env, acc)), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  if (!acc.owner) return new Response("forbidden", { status: 403 });
+  if (path === "/api/set" && b.k in ALERTS) {
+    const raw = await kvJSON(env, "settings", {});
+    raw[b.k] = !!b.v;
+    await env.KV.put("settings", JSON.stringify(raw));
+    return new Response("ok");
+  }
+  if (path === "/api/user") {
+    const users = await kvJSON(env, "users", {});
+    if (users[b.id]) { users[b.id].alerts = !!b.alerts; await env.KV.put("users", JSON.stringify(users)); }
+    return new Response("ok");
+  }
+  return new Response("not found", { status: 404 });
+}
+
 // ---------- Екрани ----------
 async function view(env, key) {
   if (key === "pre") return preView(env);
@@ -2522,6 +2647,7 @@ async function settings(env) {
 const rows = (btns, n) => { const r = []; for (let i = 0; i < btns.length; i += n) r.push(btns.slice(i, i + n)); return r; };
 function mainKb(s) {
   return [
+    [appBtn("📲 Відкрити радар (мініапп)")],
     [{ text: "🌅 Огляд зараз", callback_data: "v:overview" }, { text: "🔮 Де може бути ріст", callback_data: "v:pre" }],
     [{ text: "🏆 Рейтинг можливостей", callback_data: "v:alpha" }, { text: "📡 Спостереження", callback_data: "v:wl" }],
     [{ text: "🐋 Розумні гаманці", callback_data: "v:smart" }, { text: "🐳 Кити Hyperliquid", callback_data: "v:whales" }],
@@ -2552,6 +2678,7 @@ async function handleUpdate(env, u) {
     const q = u.callback_query, chat = q.message?.chat?.id, mid = q.message?.message_id, d = q.data || "";
     if (!own(chat)) return;
     await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: d.startsWith("v:") ? "⏳ Завантажую…" : "" });
+    if (/^(acc|rej|del):/.test(d)) return accessCallback(env, d, chat, mid);
     const s = await settings(env);
     if (d === "m") return edit(env, chat, mid, menuText(s), mainKb(s));
     if (d === "f") return edit(env, chat, mid, "⭐ <b>Основні категорії</b> (до 5)\nПо них приходять сповіщення, коли щось різко набирає інтерес:", favKb(s));
@@ -2610,6 +2737,7 @@ async function handleUpdate(env, u) {
     return;
   }
   const m = u.message;
+  if (m && m.chat?.type === "private" && !own(m.chat.id)) return guestMessage(env, m);
   if (m && own(m.chat?.id)) {
     const txt = String(m.text || "");
     if (/^\/(un)?watch\b/.test(txt)) return send(env, await watchCmd(env, txt), [[{ text: "📋 Меню", callback_data: "m" }]]);
@@ -2636,6 +2764,7 @@ async function cron(env) {
   const mnt = new Date(now).getUTCMinutes(), full = mnt % 30 < 5;
   SENT = sent;
   await safe("migrate", async () => { await migrate21(env, sigs, now); await migrate24(env, sigs); });
+  await safe("appmenu", async () => { if ((await env.KV.get("app:menu")) !== "2.9") { await setMenu(env, env.TG_CHAT); await env.KV.put("app:menu", "2.9"); } });
   if (!(await env.KV.get("report:key"))) await env.KV.put("report:key", await reportKey(env)); // для службової сторінки /diag
 
   // 1) Спершу — оновлення цін уже записаних сигналів (пріоритет на ліміт запитів) + ціни ринку BTC/SOL
@@ -2803,6 +2932,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (!env.TG_TOKEN || !env.TG_CHAT) return new Response("Додай секрети TG_TOKEN і TG_CHAT у Settings → Variables and Secrets", { status: 500 });
+    if (url.pathname === "/app") return new Response(APP_HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    if (url.pathname.startsWith("/api/") && request.method === "POST") return appApi(env, request, url.pathname);
     if (url.pathname === "/tg" && request.method === "POST") {
       if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== (await secretOf(env.TG_TOKEN))) return new Response("forbidden", { status: 403 });
       const u = await request.json().catch(() => null);
