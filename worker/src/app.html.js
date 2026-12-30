@@ -95,9 +95,9 @@ function coinCard(o,i){return '<div class="card" data-i="'+i+'"><div class="row"
 function render(){
   const m=$("#main"); if(!D)return;
   if(TAB==="alpha"){
-    seg([["e","🌱 Накопичення"],["m","🚀 Рух"],["d","🔻 Розпродаж"]],SUB,k=>{SUB=k;render()});
+    seg([["e","🌱 Зародження"],["a","🟡 Накопичення"],["m","🚀 Розгін"],["d","🔴 Ризик"]],SUB,k=>{SUB=k;render()});
     const L=(D.alpha?.[SUB]||[]);
-    m.innerHTML='<div class="h2">'+({e:"Гроші заходять, ціна ще стоїть",m:"Накопичення підтверджує ціна",d:"Розумні гроші виходять"}[SUB])+'</div>'+(L.length?L.map(coinCard).join(""):'<div class="empty">Поки порожньо — рейтинг оновлюється кожні 30 хв</div>')+bt();
+    m.innerHTML='<div class="h2">'+({e:"Перші незалежні ознаки інтересу",a:"Гроші заходять, ціна ще стоїть",m:"Ціна вже рушила",d:"Продажі або ослаблення тренду"}[SUB])+'</div>'+(L.length?L.map(coinCard).join(""):'<div class="empty">Сильних сигналів зараз немає. Оновлення кожні 30 хв</div>')+bt();
     document.querySelectorAll(".card[data-i]").forEach(c=>c.onclick=()=>openCoin(L[+c.dataset.i]));
   } else if(TAB==="wl"){
     $("#seg").innerHTML="";
@@ -134,8 +134,8 @@ function spark(pts){if(!pts||pts.length<2)return"";const xs=pts.map(p=>p[0]),ys=
   const col=ys.at(-1)>=1?"#22c55e":"#ef4444";
   return '<svg class="spark" viewBox="0 0 '+W+' '+Hh+'" preserveAspectRatio="none"><line x1="0" x2="'+W+'" y1="'+Y(1)+'" y2="'+Y(1)+'" stroke="currentColor" opacity=".2" stroke-dasharray="4 4"/><path d="'+d+'" fill="none" stroke="'+col+'" stroke-width="2.5" stroke-linejoin="round"/></svg><div class="sub">Шлях ціни після сигналу (×1 — ціна сигналу): 15 хв → 7 днів</div>'}
 function openCoin(o){haptic();const p=o.px;
-  $("#sin").innerHTML='<div class="grab"></div><div class="row">'+ring(o.sc)+'<div><div class="name" style="font-size:20px">'+H(o.sym)+'</div><div class="sub">'+({e:"🌱 Початок накопичення",m:"🚀 Рух",d:"🔻 Розпродаж"}[o.cat]||"")+'</div></div><div class="pill '+cls(o.ch)+'" style="font-size:18px">'+pct(o.ch)+'<div class="sub">'+fp(p)+'</div></div></div>'+
-  spark(o.path)+'<div class="h2">Чому в рейтингу</div><div>'+(o.why||[]).map(w=>'<span class="chip">'+H(w)+'</span>').join("")+'</div>'+
+  $("#sin").innerHTML='<div class="grab"></div><div class="row">'+ring(o.sc)+'<div><div class="name" style="font-size:20px">'+H(o.sym)+'</div><div class="sub">'+({e:"🌱 Зародження",a:"🟡 Накопичення",m:"🚀 Розгін",d:"🔴 Ризик виходу"}[o.cat]||"")+'</div></div><div class="pill '+cls(o.ch)+'" style="font-size:18px">'+pct(o.ch)+'<div class="sub">'+fp(p)+'</div></div></div>'+
+  spark(o.path)+'<div class="h2">Чому в рейтингу · сила сигналу '+o.sc+'/100</div><div>'+(o.why||[]).map(w=>'<span class="chip">'+H(w)+'</span>').join("")+'</div>'+
   (p>0&&o.cat!=="d"?'<div class="h2">План</div><div class="kv"><div><b>'+fp(p)+'</b><span>вхід</span></div><div><b class="up">'+fp(p*(o.kind==="m"?2:1.2))+'</b><span>ціль '+(o.kind==="m"?"×2":"+20%")+'</span></div><div><b class="dn">'+fp(p*(o.kind==="m"?0.7:0.9))+'</b><span>стоп '+(o.kind==="m"?"−30%":"−10%")+'</span></div></div>':'')+
   (o.url?'<a class="btn" href="'+H(o.url)+'" target="_blank">Відкрити графік ↗</a>':'')+'<div class="sub" style="text-align:center;margin-top:12px">Не порада купувати · ризик на тобі</div>';
   $("#sheet").classList.add("on")}
