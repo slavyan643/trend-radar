@@ -1,3 +1,4 @@
+import { CONTRACTS } from "./contracts.js";
 import { APP_HTML } from "./app.html.js";
 // TREND RADAR v3.9 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
@@ -1900,12 +1901,24 @@ async function hotStep(env, cs, now, add, loud, Mk, sigs = []) {
 const GTN = { ethereum: "eth", "binance-smart-chain": "bsc", solana: "solana", base: "base", "arbitrum-one": "arbitrum", "optimistic-ethereum": "optimism", avalanche: "avax", "polygon-pos": "polygon_pos", sui: "sui-network", "the-open-network": "ton", aptos: "aptos", mantle: "mantle", linea: "linea", zksync: "zksync", ronin: "ronin", scroll: "scroll", starknet: "starknet-alpha", "sei-network": "sei-network" };
 // монети з власною мережею, для яких Coin Metrics справді віддає кількість адрес (перевірено 31.12.2026)
 const CMN = { BTC: "btc", ETH: "eth", XRP: "xrp", DOGE: "doge", LTC: "ltc", ADA: "ada", BCH: "bch", ETC: "etc", ALGO: "algo", AVAX: "avaxc", ICP: "icp", ZEC: "zec", DASH: "dash", XLM: "xlm" };
+const CT = Object.fromEntries(Object.entries(CONTRACTS).flatMap(([n, t]) => t.split("\n").map((l) => { const i = l.indexOf(" "); return [l.slice(0, i), [n, l.slice(i + 1)]]; })));
 const near = (a, b) => a > 0 && b > 0 && Math.abs(a / b - 1) <= 0.07;
 // H.c[SYM] = { t, id, n: мережа, a: контракт, cap, t2 } або { t, no: 1 }; H.h[SYM] = [[час, гаманців, топ-10 %]]
 async function holdLoad(env) { const o = await kvJSON(env, "hold", {}); return { c: o.c || {}, h: o.h || {}, f: o.f || {}, dirty: false }; }
 async function holdSave(env, H) { H.dirty = false; await env.KV.put("hold", JSON.stringify({ c: H.c, h: H.h, f: H.f })); }
 // однакова назва ≠ та сама монета: приймаємо лише якщо ціна CoinGecko збігається з біржею
-async function holdFind(env, H, sym, px, now) {
+// CoinGecko часто відмовляє Cloudflare (429), тому адреси — зі списку contracts.js, а капу й звірку ціни дає GeckoTerminal
+async function holdFind(env, H, sym, px, now, card) {
+  if (CT[sym] || CMN[sym]) {
+    const mk = (H.mk ||= (await kvJSON(env, "mk:hist", [])).at(-1)?.d || {}), v = Object.values(mk).find((v) => v[3] === sym && near(v[5], px));
+    if (CMN[sym]) return { t: now, n: null, a: null, cap: v?.[1] || null };
+    const [n, a] = CT[sym], c = { t: now, n, a, cap: v?.[1] || null };
+    if (!card) return c;
+    const g = (await getJSON(`https://api.geckoterminal.com/api/v2/networks/${n}/tokens/${encodeURIComponent(a)}`, {}, 120))?.data?.attributes;
+    if (+g?.price_usd > 0 && Math.abs(+g.price_usd / px - 1) > 0.15) return null; // назву зайняла інша монета
+    if (+g?.market_cap_usd > 0) c.cap = +g.market_cap_usd;
+    return c;
+  }
   const o = H.c[sym];
   if (o && now - o.t < (o.no ? 7 : 1) * 864e5) return o.no ? null : o;
   if (o?.no) delete H.c[sym];
@@ -1922,8 +1935,8 @@ async function holdFind(env, H, sym, px, now) {
   const pl = j.platforms || {}, net = GTN[j.asset_platform_id] && pl[j.asset_platform_id] ? j.asset_platform_id : null;
   return (H.c[sym] = { t: now, id, n: net ? GTN[net] : null, a: net ? pl[net] : null, cap: j.market_data.market_cap?.usd || null });
 }
-async function holdOf(env, H, sym, px, now) {
-  const c = await holdFind(env, H, sym, px, now), arr = H.h[sym] || [];
+async function holdOf(env, H, sym, px, now, card) {
+  const c = await holdFind(env, H, sym, px, now, card), arr = H.h[sym] || [];
   if (CMN[sym] && c && !c.a) {
     const last = arr.at(-1); if (last && now - last[3] < 12 * 36e5) return c;
     const j = await getJSON(`https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=${CMN[sym]}&metrics=AdrBalCnt&frequency=1d&start_time=${new Date(now - 9 * 864e5).toISOString().slice(0, 10)}`, {}, 3600);
@@ -1940,18 +1953,14 @@ async function holdOf(env, H, sym, px, now) {
 const holdCh = (A, n) => { const z = A?.at(-1); if (!z) return null; const o = A.filter((x) => Math.abs((z[0] - x[0]) / 864e5 - n) <= n * 0.25).sort((a, b) => Math.abs(z[0] - a[0] - n * 864e5) - Math.abs(z[0] - b[0] - n * 864e5))[0]; return o ? z[1] - o[1] : null; };
 // історію збираємо наперед: щоразу кілька монет, у яких запис старший за 11 год
 async function holdStep(env, H, list, now) {
-  const seen = new Set(); let n = 0, f = 0;
+  const seen = new Set(); let n = 0;
   for (const [sym, px] of list) {
-    if (n >= 5 || f >= 3) break;
-    if (seen.has(sym)) continue; seen.add(sym);
-    const c = H.c[sym], z = H.h[sym]?.at(-1);
-    if (c?.no && now - c.t < 7 * 864e5) continue;
-    if (c && !c.no && !c.a && !CMN[sym] && now - c.t < 7 * 864e5) continue;
+    if (n >= 8) break;
+    if (seen.has(sym) || !(CT[sym] || CMN[sym])) continue; seen.add(sym);
+    const z = H.h[sym]?.at(-1);
     if (z && now - (z[3] || z[0]) < 11 * 36e5) continue;
     if (now - (H.f[sym] || 0) < 3 * 36e5) continue; // щойно пробували — даємо чергу іншим
-    if (c && !c.no && now - c.t >= 864e5 && c.a) c.t = now - 864e5 + 6e4; // контракт не змінюється: для фонового збору капу не перепитуємо
-    n++; if (!c || c.no) f++;
-    H.f[sym] = now; H.dirty = true;
+    n++; H.f[sym] = now; H.dirty = true;
     await holdOf(env, H, sym, px, now);
   }
   for (const x of Object.keys(H.f)) if (now - H.f[x] > 3 * 36e5) delete H.f[x];
@@ -1987,7 +1996,7 @@ function pastOf(sigs, sym, p, dir, now) {
 const nFull = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)} млн` : String(Math.round(n)).replace(/\B(?=(\d{3})+$)/g, " "));
 const sgn = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + nFull(Math.abs(n));
 async function coinFacts(env, r, H, sigs, now) {
-  const [D, c] = await Promise.all([r.D !== undefined ? r.D : coinDays(r.vn, r.sym), holdOf(env, H, r.sym, r.p, now)]), A = H.h[r.sym], z = A?.at(-1), out = [];
+  const [D, c] = await Promise.all([r.D !== undefined ? r.D : coinDays(r.vn, r.sym), holdOf(env, H, r.sym, r.p, now, true)]), A = H.h[r.sym], z = A?.at(-1), out = [];
   if (r.bp > 0) out.push(`🛒 Покупці: ${Math.round(r.bp * 100)}% обсягу за 6 год`);
   if (r.agg && r.agg.nL + r.agg.nS > 0) out.push(`🐳 Кити: ${r.agg.nL} лонг ${usd(r.agg.L)} · ${r.agg.nS} шорт ${usd(r.agg.S)}`);
   if (z && now - (z[3] || z[0]) < 36 * 36e5) { const d = holdCh(A, 1), w = holdCh(A, 7); out.push(`👛 Гаманців: ${nFull(z[1])}${d != null ? ` · ${sgn(d)} за добу` : ""}${w != null ? ` · ${sgn(w)} за тиждень` : ""}`); }
@@ -2134,7 +2143,7 @@ async function coinStep(env, s, sigs, now, add, loud, out) {
       ctlAdd(pool, r.st, add, now);
     }
   }
-  await holdStep(env, H, [...Object.values(St).filter((x) => !x.small).sort((a, b) => b.n - a.n), ...L.filter((u) => P[u.sym]?.I >= 1), ...L.filter((u) => !u.small).slice(0, 200)].map((u) => [u.sym, u.p]), now);
+  await holdStep(env, H, [...Object.values(St).filter((x) => !x.small).sort((a, b) => b.n - a.n), ...L.filter((u) => P[u.sym]?.I >= 1), ...L.filter((u) => !u.small)].map((u) => [u.sym, u.p]), now);
 }
 // ⚖️ випадкова монета в той самий момент: без неї не видно, чи сигнал кращий за ринок
 function ctlAdd(pool, gr, add, now, E0) {
