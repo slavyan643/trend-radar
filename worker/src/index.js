@@ -1,11 +1,11 @@
 import { APP_HTML } from "./app.html.js";
-// TREND RADAR v3.1 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v3.2 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v3.1";
-const UA = { "User-Agent": "TrendRadar/3.1 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v3.2";
+const UA = { "User-Agent": "TrendRadar/3.2 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -1929,7 +1929,7 @@ async function swTrack(env, s, sigs, now, add, loud) {
   if (!SM.length) return;
   const st = await kvJSON(env, "sw:st", { last: {}, buys: {}, sells: {}, net: {}, q: {} });
   st.sells ||= {}; st.net ||= {}; st.q ||= {};
-  st.last ||= {}; st.buys ||= {}; st.log ||= {}; st.drop ||= 0;
+  st.last ||= {}; st.buys ||= {}; st.log ||= {}; st.drop ||= 0; st.hf ||= {}; st.hfDrop ||= 0;
   for (const [k, L] of Object.entries(st.q)) st.q[k] = L.map((x) => (Array.isArray(x) ? x : [x, now])); // старий формат черги (до v3.1)
   const Q_AGE = 4 * 36e5, Q_MAX = 150; // старші за 4 год операції вже не потрібні жодному сигналу
   const bs = [];
@@ -1949,8 +1949,12 @@ async function swTrack(env, s, sigs, now, add, loud) {
     if (L.length) st.last[w] = L[0].signature; // новіші бачимо; ще не оброблені — лишаються в черзі st.q
     if (first) continue;
     const uniq = new Map([...fresh, ...(st.q[w] || [])].map((x) => [x[0], x]));
-    const queue = [...uniq.values()].filter((x) => now - x[1] <= Q_AGE).sort((a, b) => b[1] - a[1]).slice(0, Q_MAX); // спершу найновіші
+    const queue = [...uniq.values()].filter((x) => now - x[1] <= Q_AGE).sort((a, b) => b[1] - a[1]); // спершу найновіші
+    // v3.2: торговий робот (60+ транзакцій між перевірками) забиває чергу всім іншим — від нього беремо лише 10 найсвіжіших
+    if (L.length >= 60) st.hf[w] = now; else if (st.hf[w] && now - st.hf[w] > 864e5) delete st.hf[w];
     st.drop += uniq.size - queue.length; // скільки застарілих прибрано — видно в діагностиці
+    const cap = st.hf[w] ? 10 : Q_MAX;
+    if (queue.length > cap) { st[st.hf[w] ? "hfDrop" : "drop"] += queue.length - cap; queue.length = cap; }
     if (!queue.length) { delete st.q[w]; continue; }
     st.q[w] = queue;
   }
@@ -2036,7 +2040,8 @@ function hiddenCalc(L, now, px) {
   const used = new Set(), ws = [];
   for (const w of Object.keys(net)) if (net[w] > 0) { if (used.has(slot[w])) continue; used.add(slot[w]); ws.push(w); } // один блок = один «гравець»
   const sellers = Object.keys(net).filter((w) => net[w] < 0).length, total = Object.values(net).reduce((a, v) => a + v, 0);
-  const p0 = E.find((x) => x[4] > 0)?.[4] || 0, chg = p0 && px ? px / p0 : null;
+  const bp = E.filter((x) => x[2] > 0 && x[4] > 0).map((x) => x[4]); // типова ціна покупки (медіана): одна крива транзакція її не зіпсує
+  const p0 = bp.length ? median(bp) : 0, chg = p0 && px ? px / p0 : null;
   return { ws, n: ws.length, sellers, total, chg, rep: ws.filter((w) => cnt[w] >= 2).length, hrs: (now - E[0][1]) / 36e5,
     ok: ws.length >= HID.n && total >= HID.usd && sellers < ws.length && chg != null && chg <= HID.up && chg >= HID.dn };
 }
@@ -2056,7 +2061,7 @@ async function hiddenStep(env, s, st, now, add, loud) {
     if (!add(`hid:${mint}:${lv}`, null, sig, true) || !s.smartAlerts || (s.hideFake && t.fake)) continue;
     if (SENT["swk:" + mint + "3"] && now - SENT["swk:" + mint + "3"] < 4 * 36e5) continue; // щойно було гучне «розумні гаманці купують»
     await loud(`🧪🐳 <b>ПРИХОВАНЕ НАКОПИЧЕННЯ: <a href="${esc(t.url)}">${esc(t.sym)}</a></b>\n${LINE}\n🐋 Купують: ${h.n} незалежних гаманців${h.rep ? ` (${h.rep} докуповують)` : ""}\n💰 Чисті покупки за 4 год: +${usd(h.total)}\n` +
-      `💵 Ціна: ${fp(t.price)} (${pct((h.chg - 1) * 100)})\n🔻 Продають: ${h.sellers}\n💧 Ліквідність: ${usd(t.liq)}${t.fake ? "\n⚠️ схоже на штучні покупки" : ""}\n${LINE}\n` +
+      `💵 Ціна: ${fp(t.price)} (${pct((h.chg - 1) * 100)} від їхньої покупки)\n🔻 Продають: ${h.sellers}\n💧 Ліквідність: ${usd(t.liq)}${t.fake ? "\n⚠️ схоже на штучні покупки" : ""}\n${LINE}\n` +
       `👉 Ціль ×2 (${fp(t.price * 2)}) · стоп −30% (${fp(t.price * 0.7)})\n🔔 Слідкую: ×2 або 🔴 ВИХОДЬ\n⚠️ Новий сигнал на перевірці, статистики ще немає.`);
   }
 }
@@ -2457,7 +2462,11 @@ function alphaCalc({ pre, wl, hl, st, sigs, mx, now }) {
     if (ch > 50) { o.sc -= 20; o.why.push("🔥 вже сильно виросла"); } else if (ch > 20) { o.sc -= 10; o.why.push("🔥 вже виросла"); }
     o.sc = Math.max(0, Math.min(100, Math.round(o.sc))); o.n = G.length;
     const two = G.length >= 2 || o.hid;
-    if (o.sells >= 2 || (o.pk >= 2 && o.x <= o.pk * 0.6) || (o.whale <= -10 && ch <= -3 && G.some((k) => k !== "H"))) o.cat = "d";
+    if (o.sells >= 2 || (o.pk >= 2 && o.x <= o.pk * 0.6) || (o.whale <= -10 && ch <= -3 && G.some((k) => k !== "H"))) {
+      o.cat = "d";
+      o.why = o.why.filter((w) => !w.startsWith("🐸")); // у ризику пояснюємо саме ризик
+      if (o.pk >= 2 && o.x <= o.pk * 0.6) o.why.unshift(`📉 ${pct((o.x / o.pk - 1) * 100)} від піку`);
+    }
     else if ((o.kind === "m" ? ch >= 30 : ch >= 8) && o.sc >= 15 && G.some((k) => k !== "H")) o.cat = "m";
     else if (late || !two || o.sc < 20) continue;
     else o.cat = o.hid || o.nb >= 2 || o.M >= 2 ? "a" : "e";

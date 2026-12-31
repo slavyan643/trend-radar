@@ -63,6 +63,7 @@ r = C({ sigs: [g("early")], st: { ok: now, buys, net } }); t("гаманці + �
 r = C({ sigs: [g("hid")], st: { ok: now, buys, net } }); t("приховане накопичення проходить без новин", eq(all(r), ["a:MEM"]), all(r));
 r = C({ sigs: [g("early", { last: 0.01, rug: true })], st: { ok: now, buys, net } }); t("мертва монета не в рейтингу", !all(r).length, all(r));
 r = C({ sigs: [g("early", { last: 1.1, max: 1.8, path: { 1: 1.8 } })], st: { ok: now, buys, net } }); t("після ×1.5 монета не 🌱 і не 🟡", !all(r).some((x) => /^[ea]:/.test(x)), all(r));
+r = C({ sigs: [g("early", { last: 1, path: { 1: 3 } })] }); t("🔴 пояснює падіння від піку", r.d.length === 1 && r.d[0].why[0] === "📉 -67% від піку", r.d);
 t("СВІЖІСТЬ: вага 1 / 0.5 / 0", T.freshW(5e5) === 1 && T.freshW(2 * H) === 0.5 && T.freshW(4 * H) === 0 && T.freshW(NaN) === 0);
 r = [C({ pre: pre(4, 4) }).a[0].sc, C({ pre: pre(4, 4, now - 2 * H) }).a.concat(C({ pre: pre(4, 4, now - 2 * H) }).e).map((x) => x.sc), all(C({ pre: pre(4, 4, now - 4 * H) }))]; t("СВІЖІСТЬ: 2 год — менше балів, 4 год — не враховано", r[0] === 30 && r[1].every((x) => x <= 15) && !r[2].length, r);
 r = T.alphaCalc(base); t("порожній рейтинг — нормальний результат", !all(r).length);
@@ -85,14 +86,18 @@ const runSW = async (st, sigsFor, txFor, t0 = now) => { const env = { HELIUS_KEY
   globalThis.fetch = async (u, o) => { if (!String(u).includes("helius")) return String(u).includes("price/v3") ? res({ A: { usdPrice: 60 } }) : res([]); const q = JSON.parse(o.body); if (q.method === "getSignaturesForAddress") return res({ result: sigsFor(q.params[0], q.params[1]) }); calls++; const v = txFor(q.params[0]); return v === 429 ? res({}, 429) : res({ result: v }); };
   await T.swTrack(env, {}, [], t0, () => true, async () => {}); return { s: env.KV.json("sw:st"), calls }; };
 const w = W0[0], last = Object.fromEntries(W0.map((x) => [x, "old"])), t0 = W0.indexOf(w) % 2 === Math.floor(now / 3e5) % 2 ? now : now + 3e5;
-const many = Array.from({ length: 80 }, (_, i) => ({ signature: "s" + i, err: null, blockTime: Math.floor(t0 / 1e3) - i }));
+const many = Array.from({ length: 55 }, (_, i) => ({ signature: "s" + i, err: null, blockTime: Math.floor(t0 / 1e3) - i }));
 const none = tx([], []); r = await runSW({ last }, (x) => (x === w ? many : []), () => none, t0);
-t("ЧЕРГА: 80 нових транзакцій — жодної не втрачено", r.calls + (r.s.q[w]?.length || 0) === 80 && r.s.drop === 0, [r.calls, r.s.q[w]?.length, r.s.drop]);
+t("ЧЕРГА: 55 нових транзакцій — жодної не втрачено", r.calls + (r.s.q[w]?.length || 0) === 55 && r.s.drop === 0, [r.calls, r.s.q[w]?.length, r.s.drop]);
 let k = r; let runs = 1; while (k.s.q[w] && runs < 20) { k = await runSW(k.s, () => [], () => none, t0); runs++; } t(`ЧЕРГА: повністю розібрана (${runs} запусків)`, !k.s.q[w], k.s.q[w]?.length);
 r = await runSW({ last, q: { [w]: [["dead", t0 - 5 * H], ["live", t0 - H]] } }, () => [], () => none, t0); t("ЧЕРГА: старші 4 год прибрано й пораховано", r.calls === 1 && r.s.drop === 1, [r.calls, r.s.drop]);
 r = await runSW({ last }, (x) => (x === w ? many.slice(0, 2) : []), () => 429, t0); t("ЧЕРГА: відмова Helius — транзакції лишаються", r.s.q[w]?.length === 2, r.s.q);
 r = await runSW({ last }, (x) => (x === w ? many.slice(0, 1) : []), () => tx([b(2, "A", 10, w), b(3, "B", 0, w)], [b(2, "A", 0, w), b(3, "B", 5, w)], [JUP], w), t0);
 t("ТОКЕН → ТОКЕН: продаж A і покупка B по $600", r.s.sells.A?.[w]?.usd === 600 && r.s.buys.B?.[w]?.usd === 600, [r.s.sells, r.s.buys]);
+
+const w2 = W0[W0.indexOf(w) + 2]; r = await runSW({ last }, (x) => (x === w ? Array.from({ length: 100 }, (_, i) => ({ signature: "r" + i, err: null, blockTime: Math.floor(t0 / 1e3) - i })) : x === w2 ? many : []), () => none, t0);
+t("ЧЕРГА: робот не забирає запити в інших", r.calls === 65 && r.s.hfDrop === 90 && r.s.drop === 0 && !r.s.q[w2], [r.calls, r.s.hfDrop, r.s.drop, r.s.q[w2]?.length]);
+t("🧪 одна крива ціна не псує розрахунок", T.hiddenCalc([["w9", now - 3 * H, 400, 1, 50], ...lg(4, 2000)], now, 1.02).ok);
 
 // ---- CoinGecko 429 ----
 globalThis.fetch = async () => res({}, 429); const e1 = { KV: kv({ "cg:last": { ts: now - 2 * H, coins: [{ item: { id: "x" } }] }, "cg:prev": { ranks: { x: 1 }, seen: { x: now } } }) };
