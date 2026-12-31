@@ -4,7 +4,7 @@ const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src"), d
 fs.copyFileSync(path.join(src, "app.html.js"), path.join(dir, "app.html.js"));
 fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}');
 fs.writeFileSync(path.join(dir, "index.js"), fs.readFileSync(path.join(src, "index.js"), "utf8") + `
-export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, trackStep, gradeStats, gradeText, expOf, coinKey, statsView, appData, rocketStep, scanStep, wlStep, memeCard, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
+export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, trackStep, gradeStats, gradeText, expOf, coinKey, coinCalc, coinStep, cnText, coinView, migrate34, statsView, appData, rocketStep, scanStep, wlStep, memeCard, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
 const { T } = await import(path.join(dir, "index.js"));
 const st0 = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => st0(f, 0, ...a); // без очікувань
 console.log = ((l) => (...a) => /^(HTTP|HELIUS|FETCH|cron|TG)/.test(String(a[0])) ? (String(a[0]) === "cron" && (cronErr.push(a.join(" ")))) : l(...a))(console.log);
@@ -46,7 +46,7 @@ r = await runHL(S0(100, 5e4, "BTC", now - 5 * H), {}, { [A]: 9 }); t("9г дан
 r = await runHL(S0(-2000, 5e4), { [A]: [pos("BTC", -2000, 5e4)] }); t("9д кити одним рядком", r.out[0] === "🐳 Кити: BTC ШОРТ" && !r.loud.length, r.out);
 r = await runHL(r.s, { [A]: [pos("BTC", -2100, 5e4)] }); t("9е без повтору, якщо бік той самий", !r.out.length, r.out);
 const three = ALL.slice(0, 3); r = await runHL({ ts: now - 18e5, p: Object.fromEntries(ALL.map((a) => [a, {}])) }, Object.fromEntries(three.map((a) => [a, [pos("SMALL", 4e5, 1)]])));
-t("9є 3 кити в малій монеті — ф'ючерсне накопичення", r.loud.length === 1 && /^🟢.*ф'ючерсне/.test(r.loud[0]) && r.sig.some((x) => x?.type === "hidf"), r.loud);
+t("9є 3 кити в малій монеті — тихо в статистику (тепер це ознака в 🎯)", !r.loud.length && r.sig.some((x) => x?.type === "hidf"), r.loud);
 
 // ---- рейтинг ----
 const base = { pre: {}, wl: {}, hl: { agg: {}, ev: [] }, st: { ok: now }, sigs: [], mx: {}, now }, C = (x) => T.alphaCalc({ ...base, ...x }), all = (o) => ["e", "a", "m", "d"].flatMap((c) => o[c].map((q) => c + ":" + q.sym));
@@ -96,7 +96,7 @@ r = await runSW({ last }, (x) => (x === w ? many.slice(0, 1) : []), () => tx([b(
 t("ТОКЕН → ТОКЕН: продаж A і покупка B по $600", r.s.sells.A?.[w]?.usd === 600 && r.s.buys.B?.[w]?.usd === 600, [r.s.sells, r.s.buys]);
 
 const w2 = W0[W0.indexOf(w) + 2]; r = await runSW({ last }, (x) => (x === w ? Array.from({ length: 100 }, (_, i) => ({ signature: "r" + i, err: null, blockTime: Math.floor(t0 / 1e3) - i })) : x === w2 ? many : []), () => none, t0);
-t("ЧЕРГА: робот не забирає запити в інших", r.calls === 65 && r.s.hfDrop === 90 && r.s.drop === 0 && !r.s.q[w2], [r.calls, r.s.hfDrop, r.s.drop, r.s.q[w2]?.length]);
+t("ЧЕРГА: робот не забирає запити в інших", r.calls === 55 && r.s.hfDrop === 100 && r.s.drop === 0 && !r.s.q[w2], [r.calls, r.s.hfDrop, r.s.drop, r.s.q[w2]?.length]);
 t("🧪 одна крива ціна не псує розрахунок", T.hiddenCalc([["w9", now - 3 * H, 400, 1, 50], ...lg(4, 2000)], now, 1.02).ok);
 
 // ---- CoinGecko 429 ----
@@ -106,7 +106,7 @@ await T.interestCheck(e1); t("CoinGecko 429 — пам'ять про тренд�
 t("витрати залежать від ліквідності", T.COST({ src: "gt", liq: 2e4 }) > T.COST({ src: "gt", liq: 2e5 }));
 
 // ---- v3.3: градації та супровід ----
-const S1 = { followAlerts: true, rocketAlerts: true, smartAlerts: true, whaleAlerts: true, earlyAlerts: true, viralAlerts: true, preStrong: true };
+const S1 = { memes: true, followAlerts: true, rocketAlerts: true, smartAlerts: true, whaleAlerts: true, earlyAlerts: true, viralAlerts: true, preStrong: true };
 const G = (type, o = {}) => ({ type, src: "gt", tok: "TT", ref: "TT", sym: "COIN", url: "https://x", ts: now - H, p0: 1, last: 1, lt: now, max: 1, liq: 1e5, path: {}, hit: {}, sent: true, v33: 1, gr: "g", E: T.expOf(S1, type), ...o });
 const run = async (sigs, px = {}) => { const m = []; await T.trackStep({ KV: kv() }, S1, sigs, now, px, async (x) => void m.push(x.replace(/<[^>]+>/g, ""))); return m; };
 const at = (g, x) => { g.last = g.p0 * x; g.max = Math.max(g.max, g.last); return g; };
@@ -120,15 +120,35 @@ r = await run([at(q1, 9)]); t("після 🔴 — тиша", !r.length, r);
 q1 = at(G("early"), 0.65); r = await run([q1]); t("стоп → 🔴 і мінус у результаті", /стоп/.test(r[0]) && q1.res < -35, [r, q1.res]);
 q1 = at(G("early", { ts: now - 5 * H }), 1.1); r = await run([q1]); t("ранній: 4 год без цілі → 🔴", /за 4 год не дійшов/.test(r[0]), r);
 q1 = G("smart", { exitWhy: "2 розумні гаманці продають" }); r = await run([q1]); t("продажі гаманців → 🔴", /гаманці продають/.test(r[0]), r);
-q1 = G("early"); r = await run([q1], { "gt:TT": { liq: 3e4 } }); t("зникає ліквідність → 🔴", /ліквідність/.test(r[0]), r);
+q1 = G("early"); r = await run([q1], { "gt:TT": { liq: 3e4, src: "dex" } }); r = r.concat(await run([q1], { "gt:TT": { liq: 3e4, src: "jup" } })); t("ліквідність: збій джерела й одна перевірка — тиша", !r.length, r); r = await run([q1], { "gt:TT": { liq: 3e4, src: "jup" } }); t("зникає ліквідність двічі → 🔴", /ліквідність/.test(r[0]), r);
 r = await run([at(G("early", { ts: now - 3 * H, tok: "ZZ" }), 1.6), at(G("rocket", { ts: now - H, tok: "ZZ", gr: "r", p0: 1.5, max: 1.5 }), 1.05)]); t("🟢 → 🚀: пишемо лише від найновішого сигналу", !r.length, r);
-r = T.gradeStats([G("early", { res: 40, exitSent: true }), G("early", { res: -30, exitSent: true }), G("meme", { sent: false }), G("rocket", { gr: "r" })]); t("статистика: тільки надіслані, з невдалими", r[1].n === 2 && r[1].win === 50 && r[1].avg === 5 && r[0].open === 1, r);
+r = T.gradeStats([G("early", { res: 40, exitSent: true }), G("early", { res: -30, exitSent: true }), G("meme", { sent: false }), G("rocket", { gr: "r" })], true); t("статистика: тільки надіслані, з невдалими", r[1].n === 2 && r[1].win === 50 && r[1].avg === 5 && r[0].open === 1, r);
 const C1 = (o) => T.memeCard([], S1, { sym: "NEW", url: "https://x", price: 1, ageH: 1, ...o }, "early"); t("картка: 🟢 з входом, ціллю, стопом", /^🟢/.test(C1({})) && /Вхід .*ціль .*стоп/.test(C1({})), C1({})); t("підозріла монета: 🟡 не купувати", /^🟡/.test(C1({ fake: true })) && /Не купувати/.test(C1({ fake: true })), C1({ fake: true }));
 { const loud = [], sg = []; const add = (k, x, z) => (sg.push(z), true), L = async (x) => void loud.push(x);
   globalThis.fetch = async (u) => res(String(u).includes("24hr") ? [{ symbol: "WWUSDT", lastPrice: "1.2", priceChangePercent: "0.15", quoteVolume: "900000" }, { symbol: "QQUSDT", lastPrice: "1", priceChangePercent: "0.01", quoteVolume: "900000" }] : []); T.setSent({});
   await T.rocketStep({ KV: kv() }, S1, [{ ...G("meme"), sent: false, last: 1.8, holders: 0 }], now, {}, add, L); t("🚀 рух: надіслано й позначено", /СИЛЬНИЙ СИГНАЛ/.test(loud[0]) && sg[0].sent && sg[0].gr === "r", [loud, sg]);
   await T.wlStep({ KV: kv({ wl: { "c:WW": { sym: "WW", kind: "c", ts: now - H, last: now, p0: 1, why: { oi: now } } } }) }, S1, [], now, add, L); t("🚀 зі списку: надіслано й позначено", /СИЛЬНИЙ СИГНАЛ/.test(loud[1]) && sg[1].sent, [loud, sg]);
   const out = []; await T.scanStep({ KV: kv({ "sc:hist": [{ ts: now - 3 * H, d: { QQ: [1, 3e5, 1] } }] }) }, S1, [], now, add, L, out); t("🟡 тихий набір: спостерігай", sg.at(-1).gr === "y" && /поки не купувати/.test(out[0]), [sg.at(-1), out]); }
+
+// ---- v3.4: нормальна крипта ----
+const fl = (p = 1, a = 1e5, n = 57) => ({ c: Array.from({ length: n }, (_, i) => p * (1 + 0.01 * Math.sin(i))), a: Array(n).fill(a) });
+const vol = (k, m, h = 6) => { for (let i = k.a.length - h; i < k.a.length; i++) k.a[i] *= m; return k; };
+const CC = (o) => T.coinCalc({ k: fl(), p: 1, ch: 0, oi6: null, oi2: null, I: false, W: null, ...o })?.st ?? null;
+t("🎯 тиша — нічого", CC({}) === null); t("🟡 лише обсяг ×2.5", CC({ k: vol(fl(), 2.5) }) === "y");
+t("🟢 обсяг + позиції, ціна стоїть", CC({ k: vol(fl(), 2), oi6: 15, oi2: 3 }) === "g"); t("🟢 обсяг + кити ЛОНГ", CC({ k: vol(fl(), 2), W: "ЛОНГ" }) === "g");
+t("лише інтерес + кити без грошей — ні", CC({ I: true, W: "ЛОНГ" }) === null); t("кити ШОРТ: двох ознак мало", CC({ k: vol(fl(), 1.7), oi6: 12, W: "ШОРТ" }) === null);
+t("🚀 пробій коридору з обсягом", CC({ k: vol(fl(), 3, 3), p: 1.06, ch: 6 }) === "r"); t("пробій без обсягу — ні", CC({ p: 1.06, ch: 6 }) === null);
+t("🚀 +25%, обсяг і позиції ростуть", CC({ k: vol(fl(), 4, 3), p: 1.25, ch: 25, oi6: 40, oi2: 10 }) === "r"); t("+25%, позиції падають — рух слабшає", CC({ k: vol(fl(), 4, 3), p: 1.25, ch: 25, oi2: -8 }) === "x");
+t("+35% — дивись, що за монета", CC({ k: vol(fl(), 4, 3), p: 1.35, ch: 35 }) === "w"); t("+60% — мовчимо", CC({ k: vol(fl(), 4, 3), p: 1.6, ch: 60 }) === null); t("нова монета до доби — ні", CC({ k: fl(1, 1e5, 20) }) === null);
+{ const K = vol(fl(), 2), ts = Math.floor(now / 1e3), mxT = [{ symbol: "AAAUSDT", lastPrice: "1", priceChangePercent: "0.01", quoteVolume: "3000000" }, { symbol: "LOWUSDT", lastPrice: "1", priceChangePercent: "0.01", quoteVolume: "200000" }, ...Array.from({ length: 600 }, (_, i) => ({ symbol: `Z${i}USDT`, lastPrice: "1", priceChangePercent: "0", quoteVolume: "10" }))], asked = [];
+  globalThis.fetch = async (u) => { u = String(u); if (u.includes("ticker/24hr")) return res(mxT); if (u.includes("contract/ticker")) return res({ data: [] }); if (u.includes("klines")) { asked.push(u); return res([...K.c.map((c, i) => [0, "1", "1", "1", String(c), "1", 0, String(K.a[i])]), [0, "1", "1", "1", "1", "1", 0, "1"]]); } return res({}, 404); };
+  const env = { KV: kv({ "mexc:cs": { tf: [] }, "mx:syms": { LOW: 0 }, "oi:hist": [{ ts: now - 5 * H, d: { "AAA-USDT-SWAP": [2e6, 1] } }, { ts: now - 2 * H, d: { "AAA-USDT-SWAP": [2.4e6, 1] } }, { ts: now, d: { "AAA-USDT-SWAP": [2.6e6, 1] } }] }) }, loud = [], sg = [], tx = []; T.setSent({});
+  const go = () => T.coinStep(env, S1, [], now, (k, x, z, q) => (sg.push(z), x && !q && tx.push(x), true), async (x) => void loud.push(x), []);
+  await go(); t("🎯 наскрізно: 🟢 зі звуком, позначено для супроводу", loud.length === 1 && /набирають/.test(loud[0]) && sg.some((z) => z.type === "cn_g" && z.sent && z.gr === "g" && z.src === "mx"), [loud, sg]);
+  t("монети з обсягом < $1 млн не перевіряються", asked.length === 1, asked.length); t("🆕 нову монету видно", tx.some((x) => /новий лістинг/.test(x)), tx);
+  loud.length = 0; await go(); t("без повтору за добу", !loud.length, loud); globalThis.cnS = [(await T.coinView(env)), T.cnText({ sym: "ENJ", p: 0.03, g: 0.34, ch: 34, st: "w", cap: 45e6, vol: 3e6, v3: 3, oi6: null, W: null, S: [] })]; }
+{ const g = { type: "smart", sym: "Max", resT: 1, res: -4.5, v33: 1 }; await T.migrate34({ KV: kv() }, [g]); t("Max не рахується в результатах", !g.v33); }
+{ const sg = [], loud = []; T.setSent({}); globalThis.fetch = async () => res([]); await T.rocketStep({ KV: kv() }, { ...S1, rocketAlerts: false }, [{ ...G("meme"), sent: false, last: 1.8 }], now, {}, (k, x, z) => (sg.push(z), true), async (x) => void loud.push(x)); t("мемкоїни на паузі: записано тихо", sg.length === 1 && !sg[0].sent && !loud.length, [sg, loud]); }
 
 // ---- повний запуск на збережених даних (якщо є) ----
 const RealDate = Date;
@@ -142,4 +162,4 @@ for (const mode of ["усі API відмовляють", "порожні від�
   const SV = await T.statsView(env, null), AD = await T.appData(env, { owner: false, u: { first_name: "x" } }); t(`${mode}: екрани статистики відкриваються`, /Надіслані сигнали/.test(SV.text) && AD.grades.length === 3, SV);
   t(`повний запуск, ${mode}: без збоїв, сигнали на місці (${old})`, !cronErr.length && (env.KV.json("sig:list")?.length || 0) >= Math.min(old, 1) && (!old || env.KV.json("sig:list").length >= old * 0.95), cronErr);
 }
-console.log(`\nПройдено ${ok}, провалено ${bad}\n\nПриклад сповіщення:\n${sample}\n\n${C1({ v1: 5e4 })}\n\n${s1}\n\n${s2}\n\n${T.gradeText([G("early", { res: 40, exitSent: true }), G("rocket", { gr: "r" })])}`.replace(/<[^>]+>/g, "")); process.exit(bad ? 1 : 0);
+console.log(`\nПройдено ${ok}, провалено ${bad}\n\nПриклад сповіщення:\n${sample}\n\n${C1({ v1: 5e4 })}\n\n${s1}\n\n${s2}\n\n${T.gradeText([G("early", { res: 40, exitSent: true }), { ...G("cn_g"), src: "mx" }])}\n\n${cnS.join("\n\n")}`.replace(/<[^>]+>/g, "")); process.exit(bad ? 1 : 0);

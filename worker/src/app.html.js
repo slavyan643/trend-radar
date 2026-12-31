@@ -75,8 +75,8 @@ const usd=n=>n>=1e9?"$"+(n/1e9).toFixed(1)+"B":n>=1e6?"$"+(n/1e6).toFixed(1)+"M"
 const ago=t=>{const m=(Date.now()-t)/6e4;return m<60?Math.max(1,Math.round(m))+" хв тому":m<2880?Math.round(m/60)+" год тому":Math.round(m/1440)+" дн тому"};
 const cls=n=>n>0?"up":n<0?"dn":"";
 const ringC=s=>s>=70?"#22c55e":s>=45?"#f5b301":"#8a93a6";
-let D=null, TAB="alpha", SUB="e";
-const TABS=[["alpha","🏆","Рейтинг"],["wl","📡","Список"],["whales","🐳","Кити"],["smart","🐋","Гаманці"],["stats","📊","Статистика"]];
+let D=null, TAB="coins", SUB="e";
+const TABS=[["coins","🎯","Монети"],["alpha","🏆","Рейтинг"],["wl","📡","Список"],["whales","🐳","Кити"],["smart","🐋","Гаманці"],["stats","📊","Статистика"]];
 async function load(){
   $("#upd").textContent="оновлюю…";
   try{const r=await fetch("/api/data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg?.initData||""})});
@@ -94,7 +94,11 @@ const ring=(s)=>'<div class="ring" style="--p:'+s+';--c:'+ringC(s)+'">'+s+'</div
 function coinCard(o,i){return '<div class="card" data-i="'+i+'"><div class="row">'+ring(o.sc)+'<div style="min-width:0"><div class="name">'+H(o.sym)+(o.kind==="s"?' <span class="chip">акція</span>':o.kind==="m"?' <span class="chip">мем</span>':'')+'</div><div class="sub">'+H((o.why||[]).slice(0,2).join(" · "))+'</div></div><div class="pill '+cls(o.ch)+'">'+pct(o.ch)+'<div class="sub">'+fp(o.px)+'</div></div></div></div>'}
 function render(){
   const m=$("#main"); if(!D)return;
-  if(TAB==="alpha"){
+  if(TAB==="coins"){
+    $("#seg").innerHTML="";
+    const C=D.coins, G=[["g","🟢 Ще стоять, але набирають"],["r","🚀 Почався рух"],["y","🟡 Накопичення, 1 ознака"],["w","🟡 Вже +30–50%, дивись сам"]];
+    m.innerHTML=C?'<div class="sub">Перевірено '+C.n+' монет з обсягом від $1 млн · '+ago(C.ts)+'</div>'+G.map(([k,t])=>{const L=C.list.filter(x=>x.st===k);return '<div class="h2">'+t+'</div>'+(L.length?L.map(x=>'<a class="card row" style="display:flex" href="'+H(x.url)+'"><div class="ring" style="--p:'+x.n*25+';--c:'+({g:"#22c55e",r:"#5b8cff"}[k]||"#eab308")+'">'+x.n+'</div><div style="min-width:0"><div class="name">'+H(x.sym)+'</div><div class="sub">обсяг ×'+x.v+(x.oi!=null?' · позиції '+pct(x.oi):'')+(x.W?' · кити '+H(x.W):'')+(x.news?' · '+H(x.news):'')+'</div></div><div class="pill '+cls(x.ch)+'">'+pct(x.ch)+'<div class="sub">'+fp(x.p)+'</div></div></a>').join(""):'<div class="empty">Зараз немає</div>')}).join(""):'<div class="empty">Рахую, буде за 10 хв</div>';
+  } else if(TAB==="alpha"){
     seg([["e","🌱 Зародження"],["a","🟡 Накопичення"],["m","🚀 Розгін"],["d","🔴 Ризик"]],SUB,k=>{SUB=k;render()});
     const L=(D.alpha?.[SUB]||[]);
     m.innerHTML='<div class="h2">'+({e:"Перші незалежні ознаки інтересу",a:"Гроші заходять, ціна ще стоїть",m:"Ціна вже рушила",d:"Продажі або ослаблення тренду"}[SUB])+'</div>'+(L.length?L.map(coinCard).join(""):'<div class="empty">Сильних сигналів зараз немає. Оновлення кожні 30 хв</div>')+bt();
