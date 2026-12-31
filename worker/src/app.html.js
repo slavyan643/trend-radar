@@ -59,7 +59,7 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(14p
 .skel{height:76px;border-radius:18px;margin:10px 0;background:linear-gradient(90deg,var(--card),color-mix(in srgb,var(--card) 60%,var(--tx) 8%),var(--card));background-size:200% 100%;animation:sk 1.2s infinite}
 @keyframes sk{to{background-position:-200% 0}}
 .sig{display:block;border-left:4px solid var(--c)}.big{font-size:19px;font-weight:800}.px{font-weight:600;color:var(--mut);font-size:15px}.why{font-size:14px;margin-top:3px;color:color-mix(in srgb,var(--tx) 80%,transparent)}
-.sec{font-size:17px;font-weight:800;margin:20px 4px 4px}.none{color:var(--mut);padding:8px 4px 4px;font-size:14px}.foot{color:var(--mut);font-size:12.5px;text-align:center;margin:20px 10px}
+.mk{border-left:4px solid var(--c);margin-top:14px}.sec{font-size:17px;font-weight:800;margin:20px 4px 4px}.none{color:var(--mut);padding:8px 4px 4px;font-size:14px}.foot{color:var(--mut);font-size:12.5px;text-align:center;margin:20px 10px}
 details{margin-top:14px}summary{font-size:15px;font-weight:700;padding:13px 14px;background:var(--card);border-radius:14px;cursor:pointer}
 svg.spark{width:100%;height:110px;margin-top:8px}
 </style></head><body>
@@ -99,30 +99,34 @@ function coinCard(o,i){return '<div class="card" data-i="'+i+'"><div class="row"
 function render(){
   const m=$("#main"); if(!D)return;
   const row=(x,c,r,sub)=>'<a class="card sig" style="--c:'+c+'" href="'+H(x.url)+'"><div class="row"><div style="min-width:0;flex:1"><div class="big">'+H(x.sym)+' <span class="px">'+fp(x.p)+'</span></div><div class="why">'+sub+'</div></div><div class="pill">'+r+'</div></div></a>';
+  const GC={g:"#22c55e",r:"#5b8cff",x:"#f97316",s:"#a855f7"}, GN={g:"🟢 Набирають",r:"🚀 Рух",x:"🔥 Шанс на ікс",s:"🔻 Шорт"};
   const sec=(t,h,e)=>'<div class="sec">'+t+'</div>'+(h||'<div class="none">'+e+'</div>');
   if(TAB==="now"){
     $("#seg").innerHTML="";
     const C=D.coins; if(!C){m.innerHTML='<div class="empty">Рахую, буде за 10 хв</div>';return}
-    const by=k=>C.list.filter(x=>x.st===k), ch=x=>'<span class="'+cls(x.ch)+'">'+pct(x.ch)+'</span><div class="sub">за добу</div>', W=x=>H(x.why||"");
+    const by=k=>C.list.filter(x=>x.st===k), ch=x=>'<span class="'+cls(x.ch)+'">'+pct(x.ch)+'</span><div class="sub">за добу</div>', W=x=>H(x.why||"")+(x.small?" · ⚠️ мала ліквідність":""), K=C.mkt, hx=(D.mine||[]).filter(x=>x.gr==="x"&&!x.done).slice(0,6);
     const y=by("y"), w=[...by("w"),...by("x")];
-    m.innerHTML=sec("🟢 Стоїть, але набирають",by("g").map(x=>row(x,"#22c55e",ch(x),W(x))).join(""),"Зараз таких немає")+
+    m.innerHTML=(K?'<div class="card mk" style="--c:'+({"🟢":"#22c55e","🔴":"#ef4444"}[K.c]||"#f5b301")+'"><div class="big">🚦 Ринок '+H(K.t)+'</div><div class="why">Ростуть '+Math.round(K.up*100)+'% монет · BTC '+pct(K.btc)+(K.wl!=null?' · кити '+Math.round(K.wl*100)+'% у лонгу':'')+'</div></div>':"")+
+      (hx.length?sec("🔥 Шанс на ікс",hx.map(x=>row(x,"#f97316",'<span class="'+cls(x.x)+'">'+pct(x.x)+'</span><div class="sub">від сигналу</div>',H(x.why||"")+'<br>'+ago(x.ts))).join("")):"")+
+      sec("🟢 Стоїть, але набирають",by("g").map(x=>row(x,"#22c55e",ch(x),W(x))).join(""),"Зараз таких немає")+
       sec("🚀 Почався рух",by("r").map(x=>row(x,"#5b8cff",ch(x),W(x))).join(""),"Зараз таких немає")+
+      (by("s").length?sec("🔻 Слабнуть, можливий шорт",by("s").map(x=>row(x,"#a855f7",ch(x),W(x))).join("")):"")+
       (y.length?'<details><summary>🟡 Ще рано, 1 ознака · '+y.length+'</summary>'+y.map(x=>row(x,"#f5b301",ch(x),W(x))).join("")+'</details>':"")+
       (w.length?'<details><summary>⚠️ Вже виросли, дивись сам · '+w.length+'</summary>'+w.map(x=>row(x,"#8a93a6",ch(x),W(x)+(x.st==="x"?" · рух слабшає":""))).join("")+'</details>':"")+
       ((D.fresh||[]).length?'<details><summary>🆕 Нові лістинги · '+D.fresh.length+'</summary>'+D.fresh.map(x=>row(x,"#a855f7",'<span class="'+cls(x.x)+'">'+pct(x.x)+'</span>',ago(x.ts)+' · поки не купувати')).join("")+'</details>':"")+
-      '<div class="foot">Перевірено '+C.n+' монет · '+ago(C.ts)+'<br>'+H((C.ex||[]).join(", "))+'</div>';
+      '<div class="foot">Стежу за '+C.n+' монетами · '+ago(C.ts)+'<br>'+H((C.ex||[]).join(", "))+'</div>';
   } else if(TAB==="mine"){
     $("#seg").innerHTML="";
     const M=D.mine||[], o=M.filter(x=>!x.done), d=M.filter(x=>x.done).slice(0,20);
-    m.innerHTML=sec("Відкриті · "+o.length,o.map(x=>row(x,x.gr==="r"?"#5b8cff":"#22c55e",'<span class="'+cls(x.x)+'" style="font-size:20px">'+pct(x.x)+'</span>',(x.half?"🎯 Половину продано, тримай решту":"Тримай")+'<br>Вхід '+fp(x.p0)+(x.half?"":" · ціль "+fp(x.tp))+' · стоп '+fp(x.sl)+'<br>'+ago(x.ts))).join(""),"Відкритих сигналів немає")+
-      (d.length?sec("Закриті",d.map(x=>row(x,"#8a93a6",x.res==null?"—":'<span class="'+cls(x.res)+'">'+pct(x.res)+'</span>',"Вхід "+fp(x.p0)+" · "+ago(x.ts))).join("")):"");
+    m.innerHTML=sec("Відкриті · "+o.length,o.map(x=>row(x,GC[x.gr]||"#22c55e",'<span class="'+cls(x.x)+'" style="font-size:20px">'+pct(x.x)+'</span>',GN[x.gr]+" · "+(x.half?"🎯 частину закрито, тримай решту":"тримай")+'<br>'+(x.dir<0?"Шорт ":"Вхід ")+fp(x.p0)+(x.half?"":" · ціль "+fp(x.tp))+' · стоп '+fp(x.sl)+'<br>'+ago(x.ts))).join(""),"Відкритих сигналів немає")+
+      (d.length?sec("Закриті",d.map(x=>row(x,"#8a93a6",x.res==null?"—":'<span class="'+cls(x.res)+'">'+pct(x.res)+'</span>',GN[x.gr]+" · "+fp(x.p0)+" · "+ago(x.ts))).join("")):"");
   } else if(TAB==="res"){
     $("#seg").innerHTML="";
     const M=(D.mine||[]).filter(x=>x.res!=null), n=M.length, win=M.filter(x=>x.res>0).length, avg=n?M.reduce((a,x)=>a+x.res,0)/n:null;
     m.innerHTML='<div class="kv" style="margin-top:14px"><div><b>'+n+'</b><span>завершено</span></div><div><b class="up">'+win+'</b><span>у плюсі</span></div><div><b class="dn">'+(n-win)+'</b><span>у мінусі</span></div></div>'+
       '<div class="card" style="text-align:center"><div class="sub">Середній результат одного сигналу</div><div class="'+cls(avg)+'" style="font-size:34px;font-weight:800">'+pct(avg)+'</div><div class="sub">з комісіями</div></div>'+
       '<div class="foot">'+(n<20?"⏳ Ще рано судити: треба від 20 завершених, зараз "+n+".":"")+'<br>🧪 На історії ці правила прибутку ще не підтвердили. Тут видно, чи працюють вони наживо.</div>'+
-      sec("За типом",(D.grades||[]).filter(r=>r.k!=="y").map(r=>'<div class="card row"><div class="name" style="flex:1">'+H(r.t)+'</div><div class="pill">'+(r.win==null?"—":r.win+"% у плюсі")+'<div class="sub">'+r.n+' шт, '+r.open+' відкрито</div></div></div>').join(""));
+      sec("За типом",(D.grades||[]).filter(r=>r.k!=="y").map(r=>'<div class="card row"><div class="name" style="flex:1">'+H(r.t)+'</div><div class="pill">'+(r.win==null?"—":r.win+"% у плюсі")+'<div class="sub">'+r.n+' шт, '+r.open+' відкрито'+(r.avg!=null?'<br>середній '+pct(r.avg)+(r.rnd!=null?' · випадкова монета '+pct(r.rnd):''):'')+'</div></div></div>').join(""));
   } else if(TAB==="more"){
     $("#seg").innerHTML="";
     m.innerHTML='<div class="card">'+MORE.map(([k,i,t])=>'<div class="tog" data-go="'+k+'"><span>'+i+'&nbsp; '+t+'</span><span class="sub">›</span></div>').join("")+'</div>';
