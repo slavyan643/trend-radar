@@ -1904,8 +1904,8 @@ const CMN = { BTC: "btc", ETH: "eth", XRP: "xrp", DOGE: "doge", LTC: "ltc", ADA:
 const CT = Object.fromEntries(Object.entries(CONTRACTS).flatMap(([n, t]) => t.split("\n").map((l) => { const i = l.indexOf(" "); return [l.slice(0, i), [n, l.slice(i + 1)]]; })));
 const near = (a, b) => a > 0 && b > 0 && Math.abs(a / b - 1) <= 0.07;
 // H.c[SYM] = { t, id, n: мережа, a: контракт, cap, t2 } або { t, no: 1 }; H.h[SYM] = [[час, гаманців, топ-10 %]]
-async function holdLoad(env) { const o = await kvJSON(env, "hold", {}); return { c: o.c || {}, h: o.h || {}, f: o.f || {}, bad: {}, q: {}, dirty: false }; }
-async function holdSave(env, H) { H.dirty = false; await env.KV.put("hold", JSON.stringify({ c: H.c, h: H.h, f: H.f })); }
+async function holdLoad(env) { const o = await kvJSON(env, "hold", {}); return { c: o.c || {}, h: o.h || {}, f: o.f || {}, k: o.k || null, bad: {}, q: {}, dirty: false }; }
+async function holdSave(env, H) { H.dirty = false; await env.KV.put("hold", JSON.stringify({ c: H.c, h: H.h, f: H.f, k: H.k })); }
 // однакова назва ≠ та сама монета: приймаємо лише якщо ціна CoinGecko збігається з біржею
 // CoinGecko часто відмовляє Cloudflare (429), тому адреси — зі списку contracts.js, а капу й звірку ціни дає GeckoTerminal
 async function holdFind(env, H, sym, px, now, card) {
@@ -1934,8 +1934,20 @@ async function holdFind(env, H, sym, px, now, card) {
   return (H.c[sym] = { t: now, id, n: net ? GTN[net] : null, a: net ? pl[net] : null, cap: j.market_data.market_cap?.usd || null });
 }
 // власники токена: Solana — Jupiter, Ethereum і BNB Chain — Ethplorer/Binplorer, TON — TonAPI, решта — GeckoTerminal. s — джерело: приріст рахуємо лише в межах одного
+function cgLeft(env, H) {
+  if (!env.CG_KEY || (H.bad.cg || 0) >= 2) return false;
+  const d = new Date().toISOString().slice(0, 10); if (H.k?.d !== d) H.k = { d, n: 0 };
+  return H.k.n < 280;
+}
 async function holdSrc(env, n, a, H) {
   const host = { solana: "jup", eth: "eth", bsc: "bsc", ton: "ton" }[n];
+  // особистий безкоштовний ключ CoinGecko (10 тис. запитів на місяць): не залежить від спільних адрес Cloudflare
+  if (host !== "jup" && cgLeft(env, H)) {
+    H.k.n++; H.dirty = true;
+    const g = (await getJSON(`https://api.coingecko.com/api/v3/onchain/networks/${n}/tokens/${encodeURIComponent(a)}/info`, { "x-cg-demo-api-key": env.CG_KEY }, 0))?.data?.attributes, q = +g?.holders?.count, t = parseFloat(g?.holders?.distribution_percentage?.top_10);
+    if (q > 0) return { n: q, top: t > 0 && t <= 100 ? Math.round(t) : null, s: "gt" };
+    if (!g) H.bad.cg = (H.bad.cg || 0) + 1;
+  }
   if (host && (H.bad[host] || 0) < 2) {
     let q = null;
     if (host === "jup") { const j = await getJSON(`https://lite-api.jup.ag/tokens/v2/search?query=${a}`, {}, 60), t = Array.isArray(j) && j.find((x) => x.id === a); if (t?.holderCount > 0) { const ch = t.stats24h?.holderChange; q = { n: t.holderCount, p: t.usdPrice, cap: t.mcap, top: t.audit?.topHoldersPercentage > 0 ? Math.round(t.audit.topHoldersPercentage) : null, d: ch != null ? Math.round(t.holderCount - t.holderCount / (1 + ch / 100)) : null }; } }
@@ -1975,7 +1987,7 @@ async function holdStep(env, H, list, now) {
   for (const [sym, px] of list) {
     if (n >= 8) break;
     if (seen.has(sym) || !(CT[sym] || CMN[sym])) continue; seen.add(sym);
-    const ho = CT[sym] && ({ solana: "jup", eth: "eth", bsc: "bsc", ton: "ton" }[CT[sym][0]] || "gt"); if (ho && (H.bad[ho] || 0) >= 2) continue;
+    const ho = CT[sym] && ({ solana: "jup", eth: "eth", bsc: "bsc", ton: "ton" }[CT[sym][0]] || "gt"); if (ho && (H.bad[ho] || 0) >= 2 && (ho === "jup" || !cgLeft(env, H))) continue;
     const z = H.h[sym]?.at(-1);
     if (z && now - (z[3] || z[0]) < 11 * 36e5) continue;
     if (now - (H.f[sym] || 0) < 3 * 36e5) continue; // щойно пробували — даємо чергу іншим
