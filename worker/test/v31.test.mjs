@@ -150,6 +150,8 @@ t("+35% — дивись, що за монета", CC({ k: vol(fl(), 4, 3), p: 1
 { const g = { type: "smart", sym: "Max", resT: 1, res: -4.5, v33: 1 }; await T.migrate34({ KV: kv() }, [g]); t("Max не рахується в результатах", !g.v33); }
 { const sg = [], loud = []; T.setSent({}); globalThis.fetch = async () => res([]); await T.rocketStep({ KV: kv() }, { ...S1, rocketAlerts: false }, [{ ...G("meme"), sent: false, last: 1.8 }], now, {}, (k, x, z) => (sg.push(z), true), async (x) => void loud.push(x)); t("мемкоїни на паузі: записано тихо", sg.length === 1 && !sg[0].sent && !loud.length, [sg, loud]); }
 
+{ const F = fs.readFileSync(path.join(src, "index.js"), "utf8"), calls = [...F.matchAll(/\bfetch\((?:url|"https:\/\/api\.hyper|`https:\/\/mainnet)[^;]*/g)].map((x) => x[0]); t("усі запити до джерел мають ліміт часу", calls.length === 4 && calls.every((x) => x.includes("AbortSignal.timeout")), calls); }
+
 // ---- повний запуск на збережених даних (якщо є) ----
 const RealDate = Date;
 for (const mode of ["усі API відмовляють", "порожні відповіді"]) {

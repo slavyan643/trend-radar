@@ -1,11 +1,11 @@
 import { APP_HTML } from "./app.html.js";
-// TREND RADAR v3.4 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v3.5 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v3.4";
-const UA = { "User-Agent": "TrendRadar/3.4 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v3.5";
+const UA = { "User-Agent": "TrendRadar/3.5 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -116,6 +116,7 @@ function pack(head, items, tail = "") {
 // ttl = 0 — без кешу Cloudflare (для цін: мають бути свіжими, і закешована помилка не «застрягне»)
 let SUB = 0; // запити за один запуск (план Workers Paid — до 1000; з запасом)
 const SUB_MAX = 800; // v3.1: було 400 — у повних запусках китам не вистачало запитів
+const T_MAX = 12000; // v3.5: жоден сайт не може тримати бота довше 12 с
 const NET = {}; // останній код відповіді кожного сервісу — для самодіагностики
 async function getJSON(url, headers = {}, ttl = 120) {
   let host = "";
@@ -123,7 +124,7 @@ async function getJSON(url, headers = {}, ttl = 120) {
   if (++SUB > SUB_MAX) { NET[host] = "SKIP"; return null; }
   if (host === "finnhub.io") apiHit("finnhub"); else if (host === "www.alphavantage.co") apiHit("av");
   try {
-    const go = () => fetch(url, { headers: { ...UA, ...headers }, ...(ttl > 0 ? { cf: { cacheTtl: ttl, cacheEverything: true } } : {}) });
+    const go = () => fetch(url, { signal: AbortSignal.timeout(T_MAX), headers: { ...UA, ...headers }, ...(ttl > 0 ? { cf: { cacheTtl: ttl, cacheEverything: true } } : {}) });
     let r = await go();
     // спільні IP Cloudflare часто впираються в ліміт: одна повторна спроба через ~1 с
     if (r.status === 429 && SUB < SUB_MAX - 5) { SUB++; await new Promise((ok) => setTimeout(ok, 900 + Math.random() * 600)); r = await go(); }
@@ -135,7 +136,7 @@ async function getJSON(url, headers = {}, ttl = 120) {
 async function getText(url, ttl = 120) {
   if (++SUB > SUB_MAX) return null;
   try {
-    const r = await fetch(url, { headers: UA, cf: { cacheTtl: ttl, cacheEverything: true } });
+    const r = await fetch(url, { signal: AbortSignal.timeout(T_MAX), headers: UA, cf: { cacheTtl: ttl, cacheEverything: true } });
     return r.ok ? await r.text() : null;
   } catch { return null; }
 }
@@ -1946,7 +1947,7 @@ async function rpc(env, method, params) {
   if (!env.HELIUS_KEY || ++SUB > SUB_MAX) return null;
   apiHit("helius");
   try {
-    const go = () => fetch(`https://mainnet.helius-rpc.com/?api-key=${env.HELIUS_KEY}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const go = () => fetch(`https://mainnet.helius-rpc.com/?api-key=${env.HELIUS_KEY}`, { signal: AbortSignal.timeout(T_MAX), method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
     let r = await go();
     for (let i = 0; i < 2 && r.status === 429 && SUB < SUB_MAX - 5; i++) { SUB++; await new Promise((ok) => setTimeout(ok, 1200 + i * 800)); r = await go(); }
     NET["helius"] = r.status;
@@ -2259,7 +2260,7 @@ const hlSide = (o) => { const t = o.L + o.S; if (t < 5e6) return null; const x =
 async function hlOne(a) {
   if (++SUB > SUB_MAX) return null;
   try {
-    const x = await fetch("https://api.hyperliquid.xyz/info", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "clearinghouseState", user: a }) });
+    const x = await fetch("https://api.hyperliquid.xyz/info", { signal: AbortSignal.timeout(T_MAX), method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "clearinghouseState", user: a }) });
     NET["hyperliquid"] = x.status;
     const j = x.ok ? await x.json() : null;
     return Array.isArray(j?.assetPositions) ? j : null;
@@ -2375,6 +2376,7 @@ async function btcStep(env, s, sigs, now, add, out) {
   const old = await kvJSON(env, "btc:bal", {}), cur = {}, ev = [];
   for (let i = 0; i < list.length; i += 5) {
     const r = await Promise.all(list.slice(i, i + 5).map(async (a) => [a, await getJSON(`https://mempool.space/api/address/${a}`, {}, 0)]));
+    if (r.every(([, j]) => !j)) break; // сайт не відповідає — решту не чекаємо
     for (const [a, j] of r) if (j?.chain_stats) {
       const c = j.chain_stats, b = (c.funded_txo_sum - c.spent_txo_sum) / 1e8;
       cur[a] = b;
@@ -3178,7 +3180,6 @@ async function cron(env) {
   await safe("follow", async () => { await trackStep(env, s, sigs, now, pxNow, loud); }); // після гаманців: їхні продажі одразу дають 🔴
   if (!full) await safe("swLearn", async () => { await swLearnStep(env, sigs, now); });
   if (full) await safe("whales", async () => { await hlStep(env, s, sigs, now, add, loud, whaleOut); });
-  if (full) await safe("btc", async () => { await btcStep(env, s, sigs, now, add, whaleOut); });
   if (mnt % 10 < 5) await safe("scan", async () => { await scanStep(env, sQ, sigs, now, add, loud, mute); });
   if (full && new Date(now).getUTCHours() % 3 === 0 && mnt < 5) await safe("evm", async () => { await evmStep(env, sM, sigs, now, add, s.memes ? out : mute); });
   if (new Date(now).getUTCHours() === 13 && mnt < 5) await safe("tune", async () => { await rocketTune(env, now); });
@@ -3218,6 +3219,7 @@ async function cron(env) {
   });
   // 🎯 нормальна крипта — кожні 10 хв, після свіжих позицій та інтересу
   if (mnt % 10 < 5) await safe("coins", async () => { await coinStep(env, s, sigs, now, add, loud, out); });
+  if (full) await safe("btc", async () => { await btcStep(env, s, sigs, now, add, whaleOut); });
   // 🔮 Акції США: у години торгів, у легких запусках (:15, :45)
   if (!full && usMarket(now) && mnt % 30 >= 15 && mnt % 30 < 20) await safe("stk", async () => {
     const M = await kvJSON(env, "ment", { h: {} });
