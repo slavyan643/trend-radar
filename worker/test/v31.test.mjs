@@ -4,7 +4,7 @@ const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src"), d
 fs.copyFileSync(path.join(src, "app.html.js"), path.join(dir, "app.html.js"));
 fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}');
 fs.writeFileSync(path.join(dir, "index.js"), fs.readFileSync(path.join(src, "index.js"), "utf8") + `
-export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, trackStep, gradeStats, gradeText, expOf, coinKey, coinCalc, coinStep, cnText, coinView, migrate34, statsView, appData, rocketStep, scanStep, wlStep, memeCard, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
+export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, trackStep, gradeStats, gradeText, expOf, coinKey, coinCalc, coinStep, cnText, coinView, migrate34, migrate36, statsView, appData, rocketStep, scanStep, wlStep, memeCard, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
 const { T } = await import(path.join(dir, "index.js"));
 const st0 = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => st0(f, 0, ...a); // без очікувань
 console.log = ((l) => (...a) => /^(HTTP|HELIUS|FETCH|cron|TG)/.test(String(a[0])) ? (String(a[0]) === "cron" && (cronErr.push(a.join(" ")))) : l(...a))(console.log);
@@ -151,6 +151,16 @@ t("+35% — дивись, що за монета", CC({ k: vol(fl(), 4, 3), p: 1
 { const sg = [], loud = []; T.setSent({}); globalThis.fetch = async () => res([]); await T.rocketStep({ KV: kv() }, { ...S1, rocketAlerts: false }, [{ ...G("meme"), sent: false, last: 1.8 }], now, {}, (k, x, z) => (sg.push(z), true), async (x) => void loud.push(x)); t("мемкоїни на паузі: записано тихо", sg.length === 1 && !sg[0].sent && !loud.length, [sg, loud]); }
 
 { const F = fs.readFileSync(path.join(src, "index.js"), "utf8"), calls = [...F.matchAll(/\bfetch\((?:url|"https:\/\/api\.hyper|`https:\/\/mainnet)[^;]*/g)].map((x) => x[0]); t("усі запити до джерел мають ліміт часу", calls.length === 4 && calls.every((x) => x.includes("AbortSignal.timeout")), calls); }
+
+t("🚀 без жодної ознаки або проти китів — ні", CC({ k: vol(fl(), 2.6, 2), p: 1.06, ch: 6 }) === null || T.coinCalc({ k: vol(fl(), 2.6, 2), p: 1.06, ch: 6, oi6: null, oi2: null }).S.length >= 1); t("🚀 при китах ШОРТ потрібні 2 ознаки", CC({ k: vol(fl(), 3, 3), p: 1.06, ch: 6, W: "ШОРТ" }) === null);
+{ // справжній cron двічі з паузою 10 хв: «sent» проходить через збереження і чистку
+  const RD = Date, K = vol(fl(), 2), msgs = [], mxT = [{ symbol: "AAAUSDT", lastPrice: "1", priceChangePercent: "0.01", quoteVolume: "3000000" }, ...Array.from({ length: 600 }, (_, i) => ({ symbol: `Z${i}USDT`, lastPrice: "1", priceChangePercent: "0", quoteVolume: "10" }))];
+  const hAt = (n) => [5, 2, 0].map((h, i) => ({ ts: n - h * H, src: "mexc", d: { "AAA-USDT-SWAP": [[2e6, 2.4e6, 2.6e6][i], 1, 3e6, 1] } })), env = { TG_TOKEN: "t", TG_CHAT: "1", KV: kv({ "mexc:cs": { ts: now, tf: [], m: {} } }) };
+  globalThis.fetch = async (u, o) => { u = String(u); if (u.includes("api.telegram.org")) { try { msgs.push(JSON.parse(o.body).text || ""); } catch {} return res({ ok: true, result: { message_id: 1 } }); } if (u.includes("ticker/24hr")) return res(mxT); if (u.includes("contract/ticker")) return res({ data: [] }); if (u.includes("klines")) return res([...K.c.map((c, i) => [0, "1", "1", "1", String(c), "1", 0, String(K.a[i])]), [0, "1", "1", "1", "1", "1", 0, "1"]]); return res({}, 404); };
+  const t1 = Math.ceil(now / 36e5) * 36e5 + 10 * 6e4 + 5e3, cnt = [];
+  for (const d of [0, 6e5, 12e5]) { const N = t1 + d; await env.KV.put("oi:hist", JSON.stringify(hAt(N))); globalThis.Date = class extends RD { constructor(...a) { super(...(a.length ? a : [N])); } static now() { return N; } }; await T.cron(env); globalThis.Date = RD; cnt.push(msgs.filter((x) => /AAA/.test(x) && /набирають/.test(x)).length); }
+  t("наскрізно через cron: сигнал один раз, без повторів кожні 10 хв", cnt.join() === "1,1,1", cnt); }
+{ const L = ["a", "b"].map((x, i) => ({ type: "cn_g", sym: "SPX", ts: now + i })); T.setSent({}); await T.migrate36({ KV: kv() }, L, now); t("дублікати прибрано зі статистики", L.length === 1); }
 
 // ---- повний запуск на збережених даних (якщо є) ----
 const RealDate = Date;

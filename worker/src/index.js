@@ -1,11 +1,11 @@
 import { APP_HTML } from "./app.html.js";
-// TREND RADAR v3.5 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
+// TREND RADAR v3.6 — Cloudflare Worker: Telegram-бот «Радар хайпу» + сповіщення кожні 30 хв
 // Джерела без акаунтів: Google Trends (Trending Now RSS), GeckoTerminal (мемкоїни pump.fun/Solana),
 // CoinGecko, Alpha Vantage + Finnhub (акції, безкоштовні ключі), Polymarket, Bluesky, Hacker News, GitHub, Apple, Deezer.
 // Переклад і пояснення українською — Workers AI (якщо недоступний, показуємо оригінал).
 
-const VERSION = "TREND RADAR v3.5";
-const UA = { "User-Agent": "TrendRadar/3.5 (personal, non-commercial)" };
+const VERSION = "TREND RADAR v3.6";
+const UA = { "User-Agent": "TrendRadar/3.6 (personal, non-commercial)" };
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // велика: лише пояснення Google-трендів
 const AI_SMALL = "@cf/meta/llama-3.1-8b-instruct-fast";      // дешева (~6× економніша): прості переклади
 
@@ -1788,7 +1788,7 @@ function coinCalc({ k, p, ch, oi6, oi2, I, W }) {
   if (g > 0.5) st = null;
   else if (g > 0.3) st = v3 >= 1.5 ? "w" : null;                      // +30–50%: дивись, що за монета
   else if (g > 0.2) st = v3 >= 2 ? (grow ? "r" : "x") : null;          // +20–30%: лише якщо обсяг і позиції ще ростуть
-  else if (rng <= 0.1 && p >= hi * 1.01 && v3 >= 2 && move >= 0.02 && (oi2 == null || oi2 > -3)) st = "r";
+  else if (rng <= 0.1 && p >= hi * 1.01 && v3 >= 2 && move >= 0.02 && (oi2 == null || oi2 > -3) && S.length >= (W === "ШОРТ" ? 2 : 1)) st = "r";
   else if (g <= 0.1 && move >= -0.05 && rng <= 0.15 && money && S.length >= (W === "ШОРТ" ? 3 : 2)) st = "g";
   else if (Math.abs(g) <= 0.05 && Math.abs(move) <= 0.05 && rng <= 0.12 && W !== "ШОРТ" && (v6 >= 2 || (oi6 != null && oi6 >= 20))) st = "y";
   return { st, S, rng, v3, v6, move, g, grow, late: g > 0.2 };
@@ -1840,13 +1840,13 @@ async function coinStep(env, s, sigs, now, add, loud, out) {
   for (const r of res) {
     const c = r.st === "x" ? "w" : r.st;
     if (cnt[c] >= CN.max[c]) continue;
-    const S0 = SENT["cn:" + r.sym]; // { рівень, час }: повтор за добу — лише якщо стадія стала сильнішою
-    if (S0 && now - S0 < 864e5 && rank[r.st] <= (SENT["cnl:" + r.sym] || 0)) continue;
+    // повтор за добу — лише якщо стадія стала сильнішою (ключ із рівнем, значення — час: чистка «sent» не чіпає свіжі)
+    if ([1, 2, 3].some((l) => l >= rank[r.st] && now - (SENT[`cn${l}:${r.sym}`] || 0) < 864e5)) continue;
     cnt[c]++;
     const txt = cnText(r), lv = r.st === "g" || r.st === "r";
     const sig = { type: "cn_" + c, src: "mx", ref: r.sym, sym: r.sym, fut: r.fut, p0: r.p, url: cnUrl(r), n: r.S.length, S: r.S.join(""), v6: +r.v6.toFixed(2), v3: +r.v3.toFixed(2), oi6: r.oi6 == null ? null : +r.oi6.toFixed(1), g0: +(r.g * 100).toFixed(1), ...(lv ? { gr: r.st, sent: true } : {}) };
     if (!add(`cn:${r.st}:${r.sym}:${now}`, lv ? null : txt, sig, lv)) continue;
-    SENT["cn:" + r.sym] = now; SENT["cnl:" + r.sym] = rank[r.st];
+    SENT[`cn${rank[r.st]}:${r.sym}`] = now;
     if (lv) await loud(txt);
   }
 }
@@ -1933,6 +1933,13 @@ async function migrate34(env, sigs) {
   if (await env.KV.get("mig:v34")) return;
   for (const g of sigs) if (g.type === "smart" && g.sym === "Max" && g.resT) { g.v33 = 0; g.note = "помилковий вихід"; }
   await env.KV.put("mig:v34", "1");
+}
+// v3.6: прибрати дублікати 31.12.2026 (та сама монета й тип за добу) і не слати їх знову
+async function migrate36(env, sigs, now) {
+  if (await env.KV.get("mig:v36")) return;
+  const seen = new Set(), rk = { cn_y: 1, cn_w: 2, cn_g: 2, cn_r: 3 };
+  for (let i = 0; i < sigs.length; i++) { const g = sigs[i]; if (!rk[g.type]) continue; const k = g.type + g.sym; if (seen.has(k)) sigs.splice(i--, 1); else { seen.add(k); SENT[`cn${rk[g.type]}:${g.sym}`] = g.ts; } }
+  await env.KV.put("mig:v36", "1");
 }
 // перехід на v3.3: гучні сигнали, що вже були надіслані й ще відкриті, супроводжуємо далі
 async function migrate33(env, s, sigs, now) {
@@ -3132,7 +3139,7 @@ async function cron(env) {
   // v2.4: запуск кожні 5 хв; повний — у :00 і :30
   const mnt = new Date(now).getUTCMinutes(), full = mnt % 30 < 5;
   SENT = sent;
-  await safe("migrate", async () => { await migrate21(env, sigs, now); await migrate24(env, sigs); await migrate33(env, s, sigs, now); await migrate34(env, sigs); });
+  await safe("migrate", async () => { await migrate21(env, sigs, now); await migrate24(env, sigs); await migrate33(env, s, sigs, now); await migrate34(env, sigs); await migrate36(env, sigs, now); });
   await safe("appmenu", async () => { if ((await env.KV.get("app:menu")) !== "2.9") { await setMenu(env, env.TG_CHAT); await env.KV.put("app:menu", "2.9"); } });
   if (!(await env.KV.get("report:key"))) await env.KV.put("report:key", await reportKey(env)); // для службової сторінки /diag
 
@@ -3141,7 +3148,7 @@ async function cron(env) {
   await safe("track", async () => { const r = await trackSignals(env, sigs, now); follow = r.follow; mkt = r.mkt || {}; pxNow = r.px || {}; });
   if (mkt.sol > 0) SOLPX = mkt.sol;
   const hr = new Date(now).getUTCHours();
-  let sentDirty = false;
+  let sentDirty = true; // v3.6: пам'ять про надіслане зберігаємо завжди
   const wlQ = [];
   const loud = async (t) => { sentDirty = true; await sendLoud(env, t); };
   const add = (key, text, sig, silent = false) => {
