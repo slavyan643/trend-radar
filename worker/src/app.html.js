@@ -118,7 +118,7 @@ function render(){
   } else if(TAB==="stats"){
     $("#seg").innerHTML="";
     const T=D.stats||[], P=D.pf||[];
-    m.innerHTML='<div class="h2">Що працює (через добу)</div><div class="card"><table><tr><th>Тип</th><th>шт</th><th>у плюсі</th><th>медіана</th><th>×2</th></tr>'+T.map(r=>'<tr><td>'+H(r.t)+'</td><td>'+r.n+'</td><td>'+(r.win==null?"—":Math.round(r.win)+"%")+'</td><td class="'+cls(r.med)+'">'+pct(r.med)+'</td><td>'+(r.x2==null?"—":Math.round(r.x2)+"%")+'</td></tr>').join("")+'</table></div>'+
+    m.innerHTML='<div class="h2">Надіслані сигнали</div><div class="card"><table><tr><th></th><th>шт</th><th>у плюсі</th><th>середній</th><th>у роботі</th></tr>'+(D.grades||[]).map(r=>'<tr><td>'+H(r.t)+'</td><td>'+r.n+'</td><td>'+(r.win==null?"—":r.win+"%")+'</td><td class="'+cls(r.avg)+'">'+pct(r.avg)+'</td><td>'+r.open+'</td></tr>').join("")+'</table></div>'+'<div class="h2">Аналіз усіх записів, разом із тихими (через добу)</div><div class="card"><table><tr><th>Тип</th><th>шт</th><th>у плюсі</th><th>медіана</th><th>×2</th></tr>'+T.map(r=>'<tr><td>'+H(r.t)+'</td><td>'+r.n+'</td><td>'+(r.win==null?"—":Math.round(r.win)+"%")+'</td><td class="'+cls(r.med)+'">'+pct(r.med)+'</td><td>'+(r.x2==null?"—":Math.round(r.x2)+"%")+'</td></tr>').join("")+'</table></div>'+
       '<div class="h2">Віртуальний портфель · по $1000</div>'+P.map(p=>'<div class="card"><div class="row"><div class="name">'+H(p.t)+'</div><div class="pill '+cls(p.chg)+'">'+pct(p.chg)+'<div class="sub">'+p.n+' угод · '+(p.win==null?"—":p.win+"%")+' у плюсі</div></div></div></div>').join("");
   } else if(TAB==="set"){
     $("#seg").innerHTML="";

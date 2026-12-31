@@ -1,10 +1,10 @@
-// Контрольні сценарії v3.1. Запуск: node worker/test/v31.test.mjs
+// Контрольні сценарії v3.1–v3.3. Запуск: node worker/test/v31.test.mjs
 import fs from "node:fs"; import path from "node:path"; import os from "node:os"; import { fileURLToPath } from "node:url";
 const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src"), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-"));
 fs.copyFileSync(path.join(src, "app.html.js"), path.join(dir, "app.html.js"));
 fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}');
 fs.writeFileSync(path.join(dir, "index.js"), fs.readFileSync(path.join(src, "index.js"), "utf8") + `
-export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
+export const T = { txSwaps, hlStep, hlAll, swTrack, alphaCalc, hiddenCalc, hiddenStep, freshW, cgTrending, interestCheck, cron, trackStep, gradeStats, gradeText, expOf, coinKey, statsView, appData, rocketStep, scanStep, wlStep, memeCard, alphaView, COST, SW_SEED, setSent: (x) => { SENT = x; SUB = 0; } };`);
 const { T } = await import(path.join(dir, "index.js"));
 const st0 = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => st0(f, 0, ...a); // без очікувань
 console.log = ((l) => (...a) => /^(HTTP|HELIUS|FETCH|cron|TG)/.test(String(a[0])) ? (String(a[0]) === "cron" && (cronErr.push(a.join(" ")))) : l(...a))(console.log);
@@ -35,7 +35,7 @@ const pos = (c, sz, px) => ({ position: { coin: c, szi: String(sz), positionValu
 const env0 = { KV: kv() }, ALL = (await T.hlAll(env0)).map((x) => x.a), A = ALL[0];
 const runHL = async (snap, book, fails = {}) => { const env = { KV: kv({ "hl:snap": snap }) }, out = [], loud = [], sig = []; T.setSent({}); const tried = {};
   globalThis.fetch = async (u, o) => { const a = JSON.parse(o.body).user; tried[a] = (tried[a] || 0) + 1; return tried[a] <= (fails[a] || 0) ? res({}, 429) : res({ assetPositions: book[a] || [] }); };
-  await T.hlStep(env, { whaleAlerts: true }, [], now, (k, x, s) => (sig.push(s), true), async (x) => void loud.push(x), out); return { s: env.KV.json("hl:snap"), out, loud, sig, tried }; };
+  await T.hlStep(env, { whaleAlerts: true }, [], now, (k, x, s, q) => (sig.push(s), x && !q && loud.push(x), true), async (x) => void loud.push(x), out); return { s: env.KV.json("hl:snap"), out, loud, sig, tried }; };
 const S0 = (sz, px, c = "BTC", ts = now - 18e5) => ({ ts, p: Object.fromEntries(ALL.map((a) => [a, a === A ? { [c]: [sz * px, px, px, sz] } : {}])) });
 r = await runHL(S0(100, 5e4), { [A]: [pos("BTC", 100, 6e4)] }); t("7 ріст BTC без дії кита", r.s.ev.length === 0, r.s.ev);
 r = await runHL(S0(100, 5e4), { [A]: [pos("BTC", 200, 5e4)] }); t("8 реальне збільшення позиції", r.s.ev.length === 1 && r.s.ev[0].d === 5e6, r.s.ev);
@@ -46,7 +46,7 @@ r = await runHL(S0(100, 5e4, "BTC", now - 5 * H), {}, { [A]: 9 }); t("9г дан
 r = await runHL(S0(-2000, 5e4), { [A]: [pos("BTC", -2000, 5e4)] }); t("9д кити одним рядком", r.out[0] === "🐳 Кити: BTC ШОРТ" && !r.loud.length, r.out);
 r = await runHL(r.s, { [A]: [pos("BTC", -2100, 5e4)] }); t("9е без повтору, якщо бік той самий", !r.out.length, r.out);
 const three = ALL.slice(0, 3); r = await runHL({ ts: now - 18e5, p: Object.fromEntries(ALL.map((a) => [a, {}])) }, Object.fromEntries(three.map((a) => [a, [pos("SMALL", 4e5, 1)]])));
-t("9є 3 кити в малій монеті — ф'ючерсне накопичення", r.loud.length === 1 && /Ф'ЮЧЕРСНЕ/.test(r.loud[0]) && r.sig.some((x) => x?.type === "hidf"), r.loud);
+t("9є 3 кити в малій монеті — ф'ючерсне накопичення", r.loud.length === 1 && /^🟢.*ф'ючерсне/.test(r.loud[0]) && r.sig.some((x) => x?.type === "hidf"), r.loud);
 
 // ---- рейтинг ----
 const base = { pre: {}, wl: {}, hl: { agg: {}, ev: [] }, st: { ok: now }, sigs: [], mx: {}, now }, C = (x) => T.alphaCalc({ ...base, ...x }), all = (o) => ["e", "a", "m", "d"].flatMap((c) => o[c].map((q) => c + ":" + q.sym));
@@ -76,7 +76,7 @@ t("🧪 2 гаманці — ні", !T.hiddenCalc(lg(2, 9000), now, 1).ok);
 t("🧪 чисті покупки < $5000 — ні", !T.hiddenCalc([...lg(3, 2000), ["z", now, -3000, 9, 1]], now, 1).ok);
 t("🧪 один блок = один гравець", !T.hiddenCalc(lg(4, 3000).map((x) => [x[0], x[1], x[2], 7, 1]), now, 1).ok);
 const hidRun = async (sym) => { const loud = [], sig = []; T.setSent({}); globalThis.fetch = async () => res([{ id: "MM", symbol: sym, name: sym, usdPrice: 1.01, liquidity: 9e4, holderCount: 900, firstPool: { createdAt: new Date(now - 9 * H).toISOString() }, stats1h: {}, stats24h: {}, stats5m: {}, stats6h: {}, audit: {} }]);
-  await T.hiddenStep({ KV: kv() }, { smartAlerts: true }, { log: { MM: lg(4, 2000) } }, now, (k, x, s) => (sig.push(s), true), async (x) => void loud.push(x)); return { loud, sig }; };
+  await T.hiddenStep({ KV: kv() }, { smartAlerts: true }, { log: { MM: lg(4, 2000) } }, now, (k, x, s, q) => (sig.push(s), x && !q && loud.push(x), true), async () => {}); return { loud, sig }; };
 r = await hidRun("GEM"); t("🧪 сповіщення надсилається", r.loud.length === 1 && r.sig[0].type === "hid", r); const sample = r.loud[0];
 r = await hidRun("jitoSOL"); t("🧪 стейкінг SOL — ні", !r.loud.length && !r.sig.length, r);
 
@@ -105,14 +105,41 @@ T.setSent({}); r = await T.cgTrending(e1); t("CoinGecko 429 — останні �
 await T.interestCheck(e1); t("CoinGecko 429 — пам'ять про тренди не стерто", e1.KV.json("cg:prev").ranks.x === 1);
 t("витрати залежать від ліквідності", T.COST({ src: "gt", liq: 2e4 }) > T.COST({ src: "gt", liq: 2e5 }));
 
+// ---- v3.3: градації та супровід ----
+const S1 = { followAlerts: true, rocketAlerts: true, smartAlerts: true, whaleAlerts: true, earlyAlerts: true, viralAlerts: true, preStrong: true };
+const G = (type, o = {}) => ({ type, src: "gt", tok: "TT", ref: "TT", sym: "COIN", url: "https://x", ts: now - H, p0: 1, last: 1, lt: now, max: 1, liq: 1e5, path: {}, hit: {}, sent: true, v33: 1, gr: "g", E: T.expOf(S1, type), ...o });
+const run = async (sigs, px = {}) => { const m = []; await T.trackStep({ KV: kv() }, S1, sigs, now, px, async (x) => void m.push(x.replace(/<[^>]+>/g, ""))); return m; };
+const at = (g, x) => { g.last = g.p0 * x; g.max = Math.max(g.max, g.last); return g; };
+r = await run([G("meme", { sent: false, E: undefined, last: 5, max: 5 })]); t("не було сигналу — ×5 без повідомлення", !r.length, r);
+let q1 = at(G("rocket", { gr: "r" }), 1.9); r = await run([q1]); t("до цілі — тиша", !r.length, r);
+at(q1, 2.1); r = await run([q1]); t("×2.1 → 🎯 ФІКСУЙ половину", r.length === 1 && /🎯🎯 ФІКСУЙ: COIN ×2.1/.test(r[0]) && /Продай половину\n/.test(r[0]), r); const s1 = r[0];
+r = await run([q1]); t("повторно те саме не пише", !r.length, r);
+at(q1, 3.2); r = await run([q1]); t("×3.2 → ще частина", r.length === 1 && /половину того/.test(r[0]), r);
+at(q1, 1.9); r = await run([q1]); const nt = 0.5 * 2.1 + 0.25 * 3.2 + 0.25 * 1.9 - 1; t("−40% від піку → 🔴 з правильним результатом", r.length === 1 && /🔴🔴 ВИХОДЬ/.test(r[0]) && Math.abs(q1.res - (nt * 100 - T.COST(q1))) < 0.2, [r, q1.res, nt]); const s2 = r[0];
+r = await run([at(q1, 9)]); t("після 🔴 — тиша", !r.length, r);
+q1 = at(G("early"), 0.65); r = await run([q1]); t("стоп → 🔴 і мінус у результаті", /стоп/.test(r[0]) && q1.res < -35, [r, q1.res]);
+q1 = at(G("early", { ts: now - 5 * H }), 1.1); r = await run([q1]); t("ранній: 4 год без цілі → 🔴", /за 4 год не дійшов/.test(r[0]), r);
+q1 = G("smart", { exitWhy: "2 розумні гаманці продають" }); r = await run([q1]); t("продажі гаманців → 🔴", /гаманці продають/.test(r[0]), r);
+q1 = G("early"); r = await run([q1], { "gt:TT": { liq: 3e4 } }); t("зникає ліквідність → 🔴", /ліквідність/.test(r[0]), r);
+r = await run([at(G("early", { ts: now - 3 * H, tok: "ZZ" }), 1.6), at(G("rocket", { ts: now - H, tok: "ZZ", gr: "r", p0: 1.5, max: 1.5 }), 1.05)]); t("🟢 → 🚀: пишемо лише від найновішого сигналу", !r.length, r);
+r = T.gradeStats([G("early", { res: 40, exitSent: true }), G("early", { res: -30, exitSent: true }), G("meme", { sent: false }), G("rocket", { gr: "r" })]); t("статистика: тільки надіслані, з невдалими", r[1].n === 2 && r[1].win === 50 && r[1].avg === 5 && r[0].open === 1, r);
+const C1 = (o) => T.memeCard([], S1, { sym: "NEW", url: "https://x", price: 1, ageH: 1, ...o }, "early"); t("картка: 🟢 з входом, ціллю, стопом", /^🟢/.test(C1({})) && /Вхід .*ціль .*стоп/.test(C1({})), C1({})); t("підозріла монета: 🟡 не купувати", /^🟡/.test(C1({ fake: true })) && /Не купувати/.test(C1({ fake: true })), C1({ fake: true }));
+{ const loud = [], sg = []; const add = (k, x, z) => (sg.push(z), true), L = async (x) => void loud.push(x);
+  globalThis.fetch = async (u) => res(String(u).includes("24hr") ? [{ symbol: "WWUSDT", lastPrice: "1.2", priceChangePercent: "0.15", quoteVolume: "900000" }, { symbol: "QQUSDT", lastPrice: "1", priceChangePercent: "0.01", quoteVolume: "900000" }] : []); T.setSent({});
+  await T.rocketStep({ KV: kv() }, S1, [{ ...G("meme"), sent: false, last: 1.8, holders: 0 }], now, {}, add, L); t("🚀 рух: надіслано й позначено", /СИЛЬНИЙ СИГНАЛ/.test(loud[0]) && sg[0].sent && sg[0].gr === "r", [loud, sg]);
+  await T.wlStep({ KV: kv({ wl: { "c:WW": { sym: "WW", kind: "c", ts: now - H, last: now, p0: 1, why: { oi: now } } } }) }, S1, [], now, add, L); t("🚀 зі списку: надіслано й позначено", /СИЛЬНИЙ СИГНАЛ/.test(loud[1]) && sg[1].sent, [loud, sg]);
+  const out = []; await T.scanStep({ KV: kv({ "sc:hist": [{ ts: now - 3 * H, d: { QQ: [1, 3e5, 1] } }] }) }, S1, [], now, add, L, out); t("🟡 тихий набір: спостерігай", sg.at(-1).gr === "y" && /поки не купувати/.test(out[0]), [sg.at(-1), out]); }
+
 // ---- повний запуск на збережених даних (якщо є) ----
 const RealDate = Date;
 for (const mode of ["усі API відмовляють", "порожні відповіді"]) {
   const snap = process.env.KV_SNAP ? JSON.parse(fs.readFileSync(process.env.KV_SNAP, "utf8")) : {}; const env = { TG_TOKEN: "t", TG_CHAT: "1", HELIUS_KEY: "h", BIRDEYE_KEY: "b", FINNHUB_KEY: "f", KV: kv(snap) };
   const n30 = Math.ceil(now / 18e5) * 18e5 + 6e4; globalThis.Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [n30])); } static now() { return n30; } };
-  const old = env.KV.json("sig:list")?.length || 0; let tgN = 0;
-  globalThis.fetch = async (u) => { if (String(u).includes("api.telegram.org")) { tgN++; return res({ ok: true, result: { message_id: 1 } }); } return mode[0] === "у" ? res({}, 429) : res({}); };
+  const old = env.KV.json("sig:list")?.length || 0; let tgN = 0; const msgs = [];
+  globalThis.fetch = async (u, o) => { if (String(u).includes("api.telegram.org")) { tgN++; try { msgs.push(JSON.parse(o.body).text || ""); } catch {} return res({ ok: true, result: { message_id: 1 } }); } return mode[0] === "у" ? res({}, 429) : res({}); };
   cronErr.length = 0; await T.cron(env); globalThis.Date = RealDate;
+  t(`${mode}: нічого про ріст без сигналу`, !msgs.some((x) => /Відпрацювали|від першого сигналу/.test(x)), msgs);
+  const SV = await T.statsView(env, null), AD = await T.appData(env, { owner: false, u: { first_name: "x" } }); t(`${mode}: екрани статистики відкриваються`, /Надіслані сигнали/.test(SV.text) && AD.grades.length === 3, SV);
   t(`повний запуск, ${mode}: без збоїв, сигнали на місці (${old})`, !cronErr.length && (env.KV.json("sig:list")?.length || 0) >= Math.min(old, 1) && (!old || env.KV.json("sig:list").length >= old * 0.95), cronErr);
 }
-console.log(`\nПройдено ${ok}, провалено ${bad}\n\nПриклад сповіщення:\n${sample}`); process.exit(bad ? 1 : 0);
+console.log(`\nПройдено ${ok}, провалено ${bad}\n\nПриклад сповіщення:\n${sample}\n\n${C1({ v1: 5e4 })}\n\n${s1}\n\n${s2}\n\n${T.gradeText([G("early", { res: 40, exitSent: true }), G("rocket", { gr: "r" })])}`.replace(/<[^>]+>/g, "")); process.exit(bad ? 1 : 0);
