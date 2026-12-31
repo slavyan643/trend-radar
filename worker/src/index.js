@@ -1904,7 +1904,7 @@ const CMN = { BTC: "btc", ETH: "eth", XRP: "xrp", DOGE: "doge", LTC: "ltc", ADA:
 const CT = Object.fromEntries(Object.entries(CONTRACTS).flatMap(([n, t]) => t.split("\n").map((l) => { const i = l.indexOf(" "); return [l.slice(0, i), [n, l.slice(i + 1)]]; })));
 const near = (a, b) => a > 0 && b > 0 && Math.abs(a / b - 1) <= 0.07;
 // H.c[SYM] = { t, id, n: мережа, a: контракт, cap, t2 } або { t, no: 1 }; H.h[SYM] = [[час, гаманців, топ-10 %]]
-async function holdLoad(env) { const o = await kvJSON(env, "hold", {}); return { c: o.c || {}, h: o.h || {}, f: o.f || {}, dirty: false }; }
+async function holdLoad(env) { const o = await kvJSON(env, "hold", {}); return { c: o.c || {}, h: o.h || {}, f: o.f || {}, bad: {}, q: {}, dirty: false }; }
 async function holdSave(env, H) { H.dirty = false; await env.KV.put("hold", JSON.stringify({ c: H.c, h: H.h, f: H.f })); }
 // однакова назва ≠ та сама монета: приймаємо лише якщо ціна CoinGecko збігається з біржею
 // CoinGecko часто відмовляє Cloudflare (429), тому адреси — зі списку contracts.js, а капу й звірку ціни дає GeckoTerminal
@@ -1914,9 +1914,7 @@ async function holdFind(env, H, sym, px, now, card) {
     if (CMN[sym]) return { t: now, n: null, a: null, cap: v?.[1] || null };
     const [n, a] = CT[sym], c = { t: now, n, a, cap: v?.[1] || null };
     if (!card) return c;
-    const g = (await getJSON(`https://api.geckoterminal.com/api/v2/networks/${n}/tokens/${encodeURIComponent(a)}`, {}, 120))?.data?.attributes;
-    if (+g?.price_usd > 0 && Math.abs(+g.price_usd / px - 1) > 0.15) return null; // назву зайняла інша монета
-    if (+g?.market_cap_usd > 0) c.cap = +g.market_cap_usd;
+    const q = await holdSrc(env, n, a, H); if (q) { H.q[sym] = q; if (q.p > 0 && Math.abs(q.p / px - 1) > 0.15) return null; /* назву зайняла інша монета */ if (q.cap > 0) c.cap = q.cap; }
     return c;
   }
   const o = H.c[sym];
@@ -1935,6 +1933,22 @@ async function holdFind(env, H, sym, px, now, card) {
   const pl = j.platforms || {}, net = GTN[j.asset_platform_id] && pl[j.asset_platform_id] ? j.asset_platform_id : null;
   return (H.c[sym] = { t: now, id, n: net ? GTN[net] : null, a: net ? pl[net] : null, cap: j.market_data.market_cap?.usd || null });
 }
+// власники токена: Solana — Jupiter, Ethereum і BNB Chain — Ethplorer/Binplorer, TON — TonAPI, решта — GeckoTerminal. s — джерело: приріст рахуємо лише в межах одного
+async function holdSrc(env, n, a, H) {
+  const host = { solana: "jup", eth: "eth", bsc: "bsc", ton: "ton" }[n];
+  if (host && (H.bad[host] || 0) < 2) {
+    let q = null;
+    if (host === "jup") { const j = await getJSON(`https://lite-api.jup.ag/tokens/v2/search?query=${a}`, {}, 60), t = Array.isArray(j) && j.find((x) => x.id === a); if (t?.holderCount > 0) { const ch = t.stats24h?.holderChange; q = { n: t.holderCount, p: t.usdPrice, cap: t.mcap, top: t.audit?.topHoldersPercentage > 0 ? Math.round(t.audit.topHoldersPercentage) : null, d: ch != null ? Math.round(t.holderCount - t.holderCount / (1 + ch / 100)) : null }; } }
+    else if (host === "ton") { const j = await getJSON(`https://tonapi.io/v2/jettons/${a}`, {}, 60); if (j?.holders_count > 0) q = { n: j.holders_count }; }
+    else { const j = await getJSON(`https://api.${host === "eth" ? "ethplorer.io" : "binplorer.com"}/getTokenInfo/${a}?apiKey=freekey`, {}, 60); if (j?.holdersCount > 0) q = { n: j.holdersCount, p: +j.price?.rate || 0, cap: +j.price?.marketCapUsd || 0 }; }
+    if (q) return { top: null, ...q, s: host };
+    H.bad[host] = (H.bad[host] || 0) + 1;
+  }
+  if ((H.bad.gt || 0) >= 2) return null; // спільна адреса вперлась у ліміт — не наполягаємо
+  const g = (await getJSON(`https://api.geckoterminal.com/api/v2/networks/${n}/tokens/${encodeURIComponent(a)}/info`, {}, 300))?.data?.attributes, q = +g?.holders?.count, t = parseFloat(g?.holders?.distribution_percentage?.top_10);
+  if (!(q > 0)) { H.bad.gt = (H.bad.gt || 0) + 1; return null; }
+  return { n: q, top: t > 0 && t <= 100 ? Math.round(t) : null, s: "gt" };
+}
 async function holdOf(env, H, sym, px, now, card) {
   const c = await holdFind(env, H, sym, px, now, card), arr = H.h[sym] || [];
   if (CMN[sym] && c && !c.a) {
@@ -1942,6 +1956,10 @@ async function holdOf(env, H, sym, px, now, card) {
     const j = await getJSON(`https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=${CMN[sym]}&metrics=AdrBalCnt&frequency=1d&start_time=${new Date(now - 9 * 864e5).toISOString().slice(0, 10)}`, {}, 3600);
     const A = (j?.data || []).map((x) => [Date.parse(x.time.slice(0, 10)), +x.AdrBalCnt, null, now]).filter((x) => x[1] > 0);
     if (A.length) { H.h[sym] = A; H.dirty = true; }
+  } else if (c?.a && CT[sym]) {
+    const l = arr.at(-1); let q = H.q[sym]; delete H.q[sym];
+    if (!q) { if (l && now - l[0] < 5.5 * 36e5) return c; q = await holdSrc(env, c.n, c.a, H); }
+    if (q && !(q.p > 0 && Math.abs(q.p / px - 1) > 0.15)) { const z = [now, q.n, q.top, 0, q.s, q.d ?? null]; H.h[sym] = l && now - l[0] < 3 * 36e5 && l[4] === q.s ? [...arr.slice(0, -1), z] : [...arr, z].slice(-32); H.dirty = true; }
   } else if (c?.a) {
     if (arr.length && now - arr.at(-1)[0] < 5.5 * 36e5) return c;
     const a = (await getJSON(`https://api.geckoterminal.com/api/v2/networks/${c.n}/tokens/${encodeURIComponent(c.a)}/info`, {}, 300))?.data?.attributes, q = +a?.holders?.count, t = parseFloat(a?.holders?.distribution_percentage?.top_10);
@@ -1950,13 +1968,14 @@ async function holdOf(env, H, sym, px, now, card) {
   return c;
 }
 // зміна за ~n діб: порівнюємо із записом відповідного віку, інакше — нічого не показуємо
-const holdCh = (A, n) => { const z = A?.at(-1); if (!z) return null; const o = A.filter((x) => Math.abs((z[0] - x[0]) / 864e5 - n) <= n * 0.25).sort((a, b) => Math.abs(z[0] - a[0] - n * 864e5) - Math.abs(z[0] - b[0] - n * 864e5))[0]; return o ? z[1] - o[1] : null; };
+const holdCh = (A, n) => { const z = A?.at(-1); if (!z) return null; const o = A.filter((x) => (x[4] || 0) === (z[4] || 0) && Math.abs((z[0] - x[0]) / 864e5 - n) <= n * 0.25).sort((a, b) => Math.abs(z[0] - a[0] - n * 864e5) - Math.abs(z[0] - b[0] - n * 864e5))[0]; return o ? z[1] - o[1] : null; };
 // історію збираємо наперед: щоразу кілька монет, у яких запис старший за 11 год
 async function holdStep(env, H, list, now) {
   const seen = new Set(); let n = 0;
   for (const [sym, px] of list) {
     if (n >= 8) break;
     if (seen.has(sym) || !(CT[sym] || CMN[sym])) continue; seen.add(sym);
+    const ho = CT[sym] && ({ solana: "jup", eth: "eth", bsc: "bsc", ton: "ton" }[CT[sym][0]] || "gt"); if (ho && (H.bad[ho] || 0) >= 2) continue;
     const z = H.h[sym]?.at(-1);
     if (z && now - (z[3] || z[0]) < 11 * 36e5) continue;
     if (now - (H.f[sym] || 0) < 3 * 36e5) continue; // щойно пробували — даємо чергу іншим
@@ -1999,7 +2018,7 @@ async function coinFacts(env, r, H, sigs, now) {
   const [D, c] = await Promise.all([r.D !== undefined ? r.D : coinDays(r.vn, r.sym), holdOf(env, H, r.sym, r.p, now, true)]), A = H.h[r.sym], z = A?.at(-1), out = [];
   if (r.bp > 0) out.push(`🛒 Покупці: ${Math.round(r.bp * 100)}% обсягу за 6 год`);
   if (r.agg && r.agg.nL + r.agg.nS > 0) out.push(`🐳 Кити: ${r.agg.nL} лонг ${usd(r.agg.L)} · ${r.agg.nS} шорт ${usd(r.agg.S)}`);
-  if (z && now - (z[3] || z[0]) < 36 * 36e5) { const d = holdCh(A, 1), w = holdCh(A, 7); out.push(`👛 Гаманців: ${nFull(z[1])}${d != null ? ` · ${sgn(d)} за добу` : ""}${w != null ? ` · ${sgn(w)} за тиждень` : ""}`); }
+  if (z && now - (z[3] || z[0]) < 36 * 36e5) { const d = holdCh(A, 1) ?? z[5] ?? null, w = holdCh(A, 7); out.push(`👛 Гаманців: ${nFull(z[1])}${d != null ? ` · ${sgn(d)} за добу` : ""}${w != null ? ` · ${sgn(w)} за тиждень` : ""}`); }
   const t = z && now - z[0] < 7 * 864e5 ? z[2] : null;
   if (c?.cap || t) out.push(`💰 ${[c?.cap ? `Капа ${usd(c.cap)}` : null, t ? `топ-10 гаманців ${t}%` : null].filter(Boolean).join(" · ")}`);
   out.push(`⏱ ${[r.h1 > 0 ? `1 год ${pct((r.p / r.h1 - 1) * 100)}` : null, `24 год ${pct(r.ch)}`, D ? `7 днів ${pct((r.p / D.at(-7)[0] - 1) * 100)}` : null].filter(Boolean).join(" · ")}`);
