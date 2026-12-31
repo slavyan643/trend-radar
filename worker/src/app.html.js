@@ -81,15 +81,24 @@ const ringC=s=>s>=70?"#22c55e":s>=45?"#f5b301":"#8a93a6";
 let D=null, TAB="now", SUB="e";
 const TABS=[["now","🎯","Зараз"],["mine","💼","Мої сигнали"],["res","📊","Результати"],["more","•••","Ще"]];
 const MORE=[["alpha","🏆","Рейтинг"],["defi","🏦","Гроші в DeFi"],["whales","🐳","Кити"],["wl","📡","Список спостереження"],["smart","🐋","Гаманці Solana"],["stats","🔬","Аналіз усіх записів"]];
+let T0=0, BUSY=false, BAD=false;
+const since=t=>{const m=Math.floor((Date.now()-t)/6e4);return m<1?"щойно":ago(t)};
+function stamp(){ if(BUSY)return; $("#upd").textContent=D?(BAD?"⚠️ немає зв'язку · дані "+since(T0):"оновлено "+since(T0)+" · "+D.version):"" }
 async function load(){
-  $("#upd").textContent="оновлюю…";
-  try{const r=await fetch("/api/data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg?.initData||""})});
-    if(r.status===403){$("#main").innerHTML='<div class="empty">🔒 Немає доступу.<br>Напиши боту /start — власник отримає запит.</div>';$("#upd").textContent="";return}
-    D=await r.json(); $("#upd").textContent="оновлено "+ago(D.now)+" · "+D.version;
+  if(BUSY)return; BUSY=true; $("#upd").textContent="оновлюю…"; const c=new AbortController(), to=setTimeout(()=>c.abort(),20000);
+  try{const r=await fetch("/api/data",{method:"POST",cache:"no-store",signal:c.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg?.initData||""})});
+    if(r.status===403&&!D){$("#main").innerHTML='<div class="empty">🔒 Немає доступу.<br>Напиши боту /start — власник отримає запит.</div>';return}
+    if(!r.ok)throw new Error("код "+r.status);
+    const y=scrollY, op=[...document.querySelectorAll("#main details")].map(d=>d.open); D=await r.json(); T0=Date.now(); BAD=false;
     if(D.me?.owner&&!MORE.find(t=>t[0]==="set"))MORE.push(["set","⚙️","Налаштування"]);
-    nav(); render();
-  }catch(e){$("#main").innerHTML='<div class="empty">Не вдалося завантажити 😕<br><small>'+H(e)+'</small></div>'}
+    nav(); render(); document.querySelectorAll("#main details").forEach((d,i)=>{if(op[i])d.open=true}); scrollTo(0,y);
+  }catch(e){BAD=true; if(!D)$("#main").innerHTML='<div class="empty">Не вдалося завантажити 😕<br><small>'+H(e)+'</small><br>Натисни ↻ вгорі</div>'}
+  finally{clearTimeout(to);BUSY=false;stamp()}
 }
+// повернулись у мініапп — беремо свіжі дані (не частіше ніж раз на 20 с)
+const back=()=>{if(document.visibilityState!=="hidden"&&(BAD||Date.now()-T0>2e4))load()};
+document.addEventListener("visibilitychange",back); addEventListener("pageshow",back); addEventListener("focus",back); try{tg?.onEvent?.("activated",back)}catch(e){}
+setInterval(stamp,15000);
 function nav(){$("#nav").innerHTML=TABS.map(([k,i,t])=>'<button class="'+(k===TAB||(k==="more"&&MORE.some(m=>m[0]===TAB))?"on":"")+'" data-t="'+k+'"><i>'+i+'</i>'+t+'</button>').join("");
   document.querySelectorAll(".nav button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;haptic();nav();render();scrollTo(0,0)})}
 function seg(items,cur,on){$("#seg").innerHTML=items.map(([k,t])=>'<button class="'+(k===cur?"on":"")+'" data-k="'+k+'">'+t+'</button>').join("");
@@ -122,11 +131,14 @@ function render(){
       (d.length?sec("Закриті",d.map(x=>row(x,"#8a93a6",x.res==null?"—":'<span class="'+cls(x.res)+'">'+pct(x.res)+'</span>',GN[x.gr]+" · "+fp(x.p0)+" · "+ago(x.ts))).join("")):"");
   } else if(TAB==="res"){
     $("#seg").innerHTML="";
-    const M=(D.mine||[]).filter(x=>x.res!=null), n=M.length, win=M.filter(x=>x.res>0).length, avg=n?M.reduce((a,x)=>a+x.res,0)/n:null;
+    const S=D.sum.new, O=D.sum.old, n=S.n, win=S.win;
     m.innerHTML='<div class="kv" style="margin-top:14px"><div><b>'+n+'</b><span>завершено</span></div><div><b class="up">'+win+'</b><span>у плюсі</span></div><div><b class="dn">'+(n-win)+'</b><span>у мінусі</span></div></div>'+
-      '<div class="card" style="text-align:center"><div class="sub">Середній результат одного сигналу</div><div class="'+cls(avg)+'" style="font-size:34px;font-weight:800">'+pct(avg)+'</div><div class="sub">з комісіями</div></div>'+
+      '<div class="card" style="text-align:center"><div class="sub">Середній результат нового сигналу</div><div class="'+cls(S.avg)+'" style="font-size:34px;font-weight:800">'+pct(S.avg)+'</div><div class="sub">з комісіями</div></div>'+
+      (S.open?'<div class="card row"><div class="name" style="flex:1">💼 У роботі '+S.open+'<div class="sub">'+S.up+' у плюсі, '+(S.open-S.up)+' ні</div></div><div class="pill '+cls(S.oavg)+'">'+pct(S.oavg)+'<div class="sub">середній зараз</div></div></div>':"")+
+      (D.sum.all!=null&&D.sum.rnd!=null?'<div class="card row"><div class="name" style="flex:1">⚖️ Порівняння<div class="sub">усі нові сигнали проти випадкових монет</div></div><div class="pill"><span class="'+cls(D.sum.all)+'">'+pct(D.sum.all)+'</span><div class="sub">випадкові '+pct(D.sum.rnd)+'</div></div></div>':"")+
       '<div class="foot">'+(n<20?"⏳ Ще рано судити: треба від 20 завершених, зараз "+n+".":"")+'<br>🧪 На історії ці правила прибутку ще не підтвердили. Тут видно, чи працюють вони наживо.</div>'+
-      sec("За типом",(D.grades||[]).filter(r=>r.k!=="y").map(r=>'<div class="card row"><div class="name" style="flex:1">'+H(r.t)+'</div><div class="pill">'+(r.win==null?"—":r.win+"% у плюсі")+'<div class="sub">'+r.n+' шт, '+r.open+' відкрито'+(r.avg!=null?'<br>середній '+pct(r.avg)+(r.rnd!=null?' · випадкова монета '+pct(r.rnd):''):'')+'</div></div></div>').join(""));
+      sec("За типом",(D.grades||[]).filter(r=>r.k!=="y").map(r=>'<div class="card row"><div class="name" style="flex:1">'+H(r.t)+'</div><div class="pill">'+(r.win==null?"—":r.win+"% у плюсі")+'<div class="sub">'+r.n+' шт, '+r.open+' відкрито'+(r.avg!=null?'<br>середній '+pct(r.avg)+(r.rnd!=null?' · випадкова монета '+pct(r.rnd):''):'')+'</div></div></div>').join(""))+
+      (O.sent?'<details><summary>🐸 Старі типи й мемкоїни · '+O.sent+'</summary><div class="card row"><div class="name" style="flex:1">Завершено '+O.n+'<div class="sub">у плюсі '+O.win+', у мінусі '+(O.n-O.win)+'</div></div><div class="pill '+cls(O.avg)+'">'+pct(O.avg)+'<div class="sub">середній</div></div></div></details>':"");
   } else if(TAB==="more"){
     $("#seg").innerHTML="";
     m.innerHTML='<div class="card">'+MORE.map(([k,i,t])=>'<div class="tog" data-go="'+k+'"><span>'+i+'&nbsp; '+t+'</span><span class="sub">›</span></div>').join("")+'</div>';
